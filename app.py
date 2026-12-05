@@ -1,4 +1,4 @@
-import os, uuid, time
+import os, uuid
 import requests
 from smart import schedule, metadata, IST, norm
 from library import parse_content, choose
@@ -62,12 +62,6 @@ with db() as c:
 with db() as c:
  c.execute("CREATE TABLE IF NOT EXISTS thunder_facebook(profile_id TEXT PRIMARY KEY REFERENCES thunder_profiles(id), page_id TEXT NOT NULL, page_name TEXT NOT NULL, token TEXT NOT NULL)")
  c.execute("ALTER TABLE thunder_jobs ADD COLUMN IF NOT EXISTS facebook_id TEXT")
-
-# Instagram is deliberately isolated from the existing Facebook connection and publishing path.
-with db() as c:
- c.execute("CREATE TABLE IF NOT EXISTS thunder_instagram(profile_id TEXT PRIMARY KEY REFERENCES thunder_profiles(id), page_id TEXT NOT NULL, ig_user_id TEXT NOT NULL, username TEXT NOT NULL DEFAULT '', token TEXT NOT NULL)")
- c.execute("ALTER TABLE thunder_jobs ADD COLUMN IF NOT EXISTS instagram_id TEXT")
- c.execute("ALTER TABLE thunder_jobs ADD COLUMN IF NOT EXISTS instagram_container_id TEXT")
 
 with db() as c:
  c.execute('CREATE TABLE IF NOT EXISTS thunder_title_memory(key TEXT PRIMARY KEY)')
@@ -206,103 +200,6 @@ def facebook_status(ident):
   with db() as c: c.execute("UPDATE thunder_jobs SET status='Published' WHERE id=%s AND status='Submitted to Facebook'",(ident,))
  return back(profile)
 
-@app.get('/oauth/instagram')
-def instagram_connect():
- ident=profile_id(); state=secrets.token_urlsafe(32)
- session['ig_state']=state; session['ig_profile']=ident
- args={'client_id':os.environ['META_APP_ID'],'redirect_uri':os.environ['META_INSTAGRAM_REDIRECT_URI'],'state':state,'response_type':'code'}
- if os.getenv('META_CONFIG_ID'):
-  args['config_id']=os.environ['META_CONFIG_ID']
- else:
-  args['scope']='pages_show_list,pages_read_engagement,instagram_basic,instagram_content_publish'
- return redirect('https://www.facebook.com/'+os.getenv('META_GRAPH_VERSION','v24.0')+'/dialog/oauth?'+urlencode(args))
-
-@app.get('/oauth/instagram/callback')
-def instagram_callback():
- state=session.pop('ig_state',None); ident=session.pop('ig_profile',None)
- if not state or not ident or not secrets.compare_digest(state,request.args.get('state','')): abort(400,'Invalid Instagram OAuth state')
- if request.args.get('error') or not request.args.get('code'): abort(400,'Instagram authorization declined')
- try:
-  token=graph('oauth/access_token',params={'client_id':os.environ['META_APP_ID'],'client_secret':os.environ['META_APP_SECRET'],'redirect_uri':os.environ['META_INSTAGRAM_REDIRECT_URI'],'code':request.args['code']})['access_token']
-  token=graph('oauth/access_token',params={'grant_type':'fb_exchange_token','client_id':os.environ['META_APP_ID'],'client_secret':os.environ['META_APP_SECRET'],'fb_exchange_token':token})['access_token']
-  pages=graph('me/accounts',token=token,params={'fields':'id,name,access_token,instagram_business_account{id,username}','limit':100}).get('data',[])
-  eligible=[]
-  for page in pages:
-   account=page.get('instagram_business_account') or {}
-   if account.get('id') and page.get('access_token'):
-    eligible.append({'page_id':page['id'],'page_name':page.get('name','Facebook Page'),'ig_user_id':account['id'],'username':account.get('username',''),'access_token':page['access_token']})
- except Exception as e:
-  app.logger.warning('Instagram authorization failed: %s',type(e).__name__)
-  abort(502,'Instagram authorization failed. Check Meta app permissions and linked professional account.')
- nonce=secrets.token_urlsafe(24)
- with db() as c:
-  c.execute("CREATE TABLE IF NOT EXISTS thunder_ig_choices(nonce TEXT PRIMARY KEY, profile_id TEXT NOT NULL, payload TEXT NOT NULL, expires TIMESTAMPTZ NOT NULL)")
-  c.execute("DELETE FROM thunder_ig_choices WHERE expires < now()")
-  c.execute("INSERT INTO thunder_ig_choices VALUES(%s,%s,%s,now()+interval '10 minutes')",(nonce,ident,cipher().encrypt(json.dumps(eligible).encode()).decode()))
- session['ig_choice']=nonce; session.setdefault('csrf',secrets.token_hex(32))
- return render_template('instagram_accounts.html',accounts=[{'page_id':x['page_id'],'page_name':x['page_name'],'username':x['username']} for x in eligible],active=ident)
-
-@app.post('/instagram/select')
-def instagram_select():
- ident=profile_id(); nonce=session.pop('ig_choice',None)
- if not nonce: abort(400,'Instagram account selection expired; reconnect')
- with db() as c:
-  row=c.execute('SELECT * FROM thunder_ig_choices WHERE nonce=%s AND profile_id=%s AND expires>now()',(nonce,ident)).fetchone()
-  c.execute('DELETE FROM thunder_ig_choices WHERE nonce=%s',(nonce,))
-  if not row: abort(400,'Instagram account selection expired; reconnect')
-  accounts=json.loads(cipher().decrypt(row['payload'].encode()))
-  account=next((x for x in accounts if x['page_id']==request.form.get('page_id')),None)
-  if not account: abort(400,'Invalid Instagram account')
-  encrypted=cipher().encrypt(account['access_token'].encode()).decode()
-  c.execute('INSERT INTO thunder_instagram(profile_id,page_id,ig_user_id,username,token) VALUES(%s,%s,%s,%s,%s) ON CONFLICT(profile_id) DO UPDATE SET page_id=EXCLUDED.page_id,ig_user_id=EXCLUDED.ig_user_id,username=EXCLUDED.username,token=EXCLUDED.token',(ident,account['page_id'],account['ig_user_id'],account['username'],encrypted))
- return back(ident,'accounts')
-
-@app.post('/instagram/disconnect')
-def instagram_disconnect():
- ident=profile_id()
- with db() as c: c.execute('DELETE FROM thunder_instagram WHERE profile_id=%s',(ident,))
- return back(ident,'accounts')
-
-def process_instagram():
- with db() as c:
-  r=c.execute("SELECT * FROM thunder_jobs WHERE platform='Instagram' AND auto_enabled AND status IN ('Pending','Instagram Processing') AND instagram_id IS NULL AND scheduled<=%s AND EXISTS(SELECT 1 FROM thunder_instagram i WHERE i.profile_id=thunder_jobs.profile_id) ORDER BY scheduled LIMIT 1 FOR UPDATE SKIP LOCKED",(datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M'),)).fetchone()
-  if not r: return 'no_job'
-  t=c.execute('SELECT * FROM thunder_instagram WHERE profile_id=%s',(r['profile_id'],)).fetchone()
-  if not t: return 'not_connected'
-  if r['status']=='Pending':
-   c.execute("UPDATE thunder_jobs SET status='Uploading',attempts=attempts+1,started_at=now() WHERE id=%s",(r['id'],))
- try:
-  token=cipher().decrypt(t['token'].encode()).decode()
-  if r['status']=='Pending':
-   if not r['file'].startswith('videos/'): raise RuntimeError('Unsupported stored video path')
-   # A temporary signed URL lets Meta fetch the private R2 object without making the bucket public.
-   video_url=storage().generate_presigned_url('get_object',Params={'Bucket':bucket(),'Key':r['file']},ExpiresIn=86400)
-   caption=(r['title']+'\n'+(r['description'] or ''))[:2200]
-   container=graph(t['ig_user_id']+'/media','POST',token,data={'media_type':'REELS','video_url':video_url,'caption':caption,'share_to_feed':'true'})
-   container_id=container.get('id')
-   if not container_id: raise RuntimeError('Instagram did not return a media container')
-   with db() as c: c.execute("UPDATE thunder_jobs SET status='Instagram Processing',instagram_container_id=%s,error=NULL WHERE id=%s",(container_id,r['id']))
-   return 'instagram_processing'
-  container_id=r['instagram_container_id']
-  if not container_id: raise RuntimeError('Instagram container is missing')
-  status=graph(container_id,token=token,params={'fields':'status_code,status'})
-  code=status.get('status_code')
-  if code=='IN_PROGRESS':
-   return 'instagram_processing'
-  if code=='PUBLISHED':
-   raise RuntimeError('Instagram reports this container is already published; verify the account before retry')
-  if code!='FINISHED':
-   raise RuntimeError('Instagram media processing status: '+str(code or 'unknown'))
-  result=graph(t['ig_user_id']+'/media_publish','POST',token,data={'creation_id':container_id})
-  media_id=result.get('id')
-  if not media_id: raise RuntimeError('Instagram publish returned no media ID')
-  with db() as c: c.execute("UPDATE thunder_jobs SET status='Published to Instagram',instagram_id=%s,instagram_container_id=NULL,error=NULL WHERE id=%s",(media_id,r['id']))
-  return 'instagram_published'
- except Exception as e:
-  app.logger.warning('Instagram publishing failed: %s',type(e).__name__)
-  with db() as c: c.execute("UPDATE thunder_jobs SET status='Needs review',error='Instagram publishing failed; check Instagram before retry' WHERE id=%s",(r['id'],))
-  return 'needs_review'
-
 @app.get('/privacy')
 @app.get('/terms')
 @app.get('/data-deletion')
@@ -382,13 +279,8 @@ def youtube_publish(ident):
 def scheduler_run():
  with db() as c:
   c.execute("UPDATE thunder_jobs SET status='Needs review',error='Interrupted upload: check destination platform before retry' WHERE status='Uploading' AND started_at < now()-interval '30 minutes'")
- workers=(process_job,process_facebook,process_instagram)
- # Rotate first priority on each scheduler tick so one platform cannot starve the others.
- start=datetime.now(timezone.utc).minute % len(workers)
- result='no_job'
- for offset in range(len(workers)):
-  result=workers[(start+offset)%len(workers)]()
-  if result!='no_job': break
+ result=process_job()
+ if result=='no_job': result=process_facebook()
  return {'result':result}
 @app.before_request
 def auth():
@@ -409,14 +301,13 @@ def csrf():
 def home():
  session.setdefault('csrf',secrets.token_hex(32))
  with db() as c:
-  profiles=c.execute("SELECT p.*, EXISTS(SELECT 1 FROM thunder_connections t WHERE t.profile_id=p.id) AS connected,(SELECT count(*) FROM thunder_jobs j WHERE j.profile_id=p.id AND j.status IN ('Pending','Uploading','Instagram Processing')) AS pending FROM thunder_profiles p ORDER BY name").fetchall()
+  profiles=c.execute("SELECT p.*, EXISTS(SELECT 1 FROM thunder_connections t WHERE t.profile_id=p.id) AS connected,(SELECT count(*) FROM thunder_jobs j WHERE j.profile_id=p.id AND j.status IN ('Pending','Uploading')) AS pending FROM thunder_profiles p ORDER BY name").fetchall()
   active=profile_id()
   rows=c.execute('SELECT * FROM thunder_jobs WHERE profile_id=%s ORDER BY scheduled',(active,)).fetchall()
   connected=bool(c.execute('SELECT profile_id FROM thunder_connections WHERE profile_id=%s',(active,)).fetchone())
  with db() as c:
   facebook=c.execute('SELECT page_id,page_name FROM thunder_facebook WHERE profile_id=%s',(active,)).fetchone()
-  instagram=c.execute('SELECT page_id,ig_user_id,username FROM thunder_instagram WHERE profile_id=%s',(active,)).fetchone()
- return render_template('index.html',facebook=facebook,instagram=instagram,rows=rows, connected=connected, profiles=profiles, active=active, counts={k:sum(r['status'] in states for r in rows) for k,states in [('Pending',('Pending','Due - API not connected','Instagram Processing')),('Published',('Uploaded public','Published','Published to Instagram')),('Failed',('Needs review','Failed'))]})
+ return render_template('index.html',facebook=facebook,rows=rows, connected=connected, profiles=profiles, active=active, counts={k:sum(r['status'] in states for r in rows) for k,states in [('Pending',('Pending','Due - API not connected')),('Published',('Uploaded public','Published')),('Failed',('Needs review','Failed'))]})
 @app.post('/smart/preview')
 def smart_preview():
  profile=profile_id()
@@ -427,7 +318,7 @@ def smart_preview():
    used={r['key'] for r in c.execute('SELECT key FROM thunder_title_memory').fetchall()}
    used.update(norm(r['title']) for r in c.execute('SELECT title FROM thunder_jobs').fetchall())
    extra=[r['phrase'] for r in c.execute('SELECT phrase FROM thunder_knowledge WHERE topic=%s',(norm(topic),)).fetchall()]
-   occupied=[datetime.fromisoformat(r['scheduled']).replace(tzinfo=timezone.utc).astimezone(IST) for r in c.execute("SELECT DISTINCT scheduled FROM thunder_jobs WHERE profile_id=%s AND status IN ('Pending','Uploading','Due - API not connected','Instagram Processing')",(profile,)).fetchall()]
+   occupied=[datetime.fromisoformat(r['scheduled']).replace(tzinfo=timezone.utc).astimezone(IST) for r in c.execute("SELECT DISTINCT scheduled FROM thunder_jobs WHERE profile_id=%s AND status IN ('Pending','Uploading','Due - API not connected')",(profile,)).fetchall()]
   dates=schedule(len(names),daily,request.form['start'],occupied=occupied,mode=mode)
   content_mode=request.form.get('content_mode','hybrid')
   if content_mode not in ('hybrid','library','internal'): raise ValueError('Invalid content mode')
@@ -481,7 +372,7 @@ def smart_upload():
  profile=profile_id(); platforms=request.form.getlist('platform'); kids=request.form.get('kids'); mode=request.form.get('mode','continue')
  try: items=json.loads(request.form['items']); ids=json.loads(request.form['ids'])
  except Exception: abort(400,'Invalid metadata')
- if not ids or len(set(ids))!=len(ids) or len(items)!=len(ids) or not platforms or len(set(platforms))!=len(platforms) or any(x not in ('YouTube','Facebook','Instagram') for x in platforms) or kids not in ('yes','no'): abort(400,'Invalid batch')
+ if not ids or len(set(ids))!=len(ids) or len(items)!=len(ids) or not platforms or len(set(platforms))!=len(platforms) or any(x not in ('YouTube','Facebook') for x in platforms) or kids not in ('yes','no'): abort(400,'Invalid batch')
  with db() as c:
   c.execute('LOCK TABLE thunder_jobs IN EXCLUSIVE MODE'); c.execute('LOCK TABLE thunder_title_memory IN EXCLUSIVE MODE')
   drafts=[c.execute('SELECT * FROM thunder_drafts WHERE id=%s AND profile_id=%s FOR UPDATE',(i,profile)).fetchone() for i in ids]
@@ -489,10 +380,10 @@ def smart_upload():
   if all(d['committed'] for d in drafts): return {'ok':True,'url':'/?profile='+profile+'#queue'}
   if any(d['committed'] for d in drafts): abort(409,'Some videos already scheduled')
   for platform in platforms:
-   table={'YouTube':'thunder_connections','Facebook':'thunder_facebook','Instagram':'thunder_instagram'}[platform]
+   table='thunder_connections' if platform=='YouTube' else 'thunder_facebook'
    if not c.execute('SELECT profile_id FROM '+table+' WHERE profile_id=%s',(profile,)).fetchone(): abort(400,platform+' not connected')
   used={norm(r['title']) for r in c.execute('SELECT title FROM thunder_jobs').fetchall()}
-  occupied={r['scheduled'] for r in c.execute("SELECT scheduled FROM thunder_jobs WHERE profile_id=%s AND status IN ('Pending','Uploading','Due - API not connected','Instagram Processing')",(profile,)).fetchall()}
+  occupied={r['scheduled'] for r in c.execute("SELECT scheduled FROM thunder_jobs WHERE profile_id=%s AND status IN ('Pending','Uploading','Due - API not connected')",(profile,)).fetchall()}
   for d,item in zip(drafts,items):
    title=item['title'].strip(); k=norm(title)
    if not k or len(title)>99 or len(item['description'])>5000 or k in used or not c.execute('INSERT INTO thunder_title_memory VALUES(%s) ON CONFLICT DO NOTHING RETURNING key',(k,)).fetchone(): abort(409,'Duplicate or invalid title; regenerate')
@@ -513,10 +404,7 @@ def upload():
  files=request.files.getlist('video'); title=request.form.get('title','').strip(); platform=request.form['platform']; scheduled=request.form['scheduled']
  interval=int(request.form.get('interval','0'))
  if not 0<=interval<=10080: abort(400,'Invalid interval')
- auto=request.form.get('auto')=='yes' and platform in ('YouTube','Facebook','Instagram')
- if platform=='Instagram' and auto:
-  with db() as c:
-   if not c.execute('SELECT profile_id FROM thunder_instagram WHERE profile_id=%s',(profile,)).fetchone(): abort(400,'Instagram not connected')
+ auto=request.form.get('auto')=='yes' and platform in ('YouTube','Facebook')
  kids=request.form.get('kids')
  if auto and platform=='YouTube' and kids not in ('yes','no'): abort(400,'Choose audience')
  scheduled=(datetime.strptime(scheduled,'%Y-%m-%dT%H:%M')-timedelta(hours=5,minutes=30)).strftime('%Y-%m-%dT%H:%M')
