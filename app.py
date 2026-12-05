@@ -271,6 +271,8 @@ def process_instagram():
   if not t: return 'not_connected'
   if r['status']=='Pending':
    c.execute("UPDATE thunder_jobs SET status='Uploading',attempts=attempts+1,started_at=now() WHERE id=%s",(r['id'],))
+  else:
+   c.execute("UPDATE thunder_jobs SET status='Instagram Checking',started_at=now() WHERE id=%s",(r['id'],))
  try:
   token=cipher().decrypt(t['token'].encode()).decode()
   if r['status']=='Pending':
@@ -288,6 +290,8 @@ def process_instagram():
   status=graph(container_id,token=token,params={'fields':'status_code,status'})
   code=status.get('status_code')
   if code=='IN_PROGRESS':
+   with db() as c:
+    c.execute("UPDATE thunder_jobs SET status='Instagram Processing' WHERE id=%s AND status='Instagram Checking'",(r['id'],))
    return 'instagram_processing'
   if code=='PUBLISHED':
    raise RuntimeError('Instagram reports this container is already published; verify the account before retry')
@@ -381,7 +385,7 @@ def youtube_publish(ident):
 @app.post('/scheduler/run')
 def scheduler_run():
  with db() as c:
-  c.execute("UPDATE thunder_jobs SET status='Needs review',error='Interrupted upload: check destination platform before retry' WHERE status='Uploading' AND started_at < now()-interval '30 minutes'")
+  c.execute("UPDATE thunder_jobs SET status='Needs review',error='Interrupted upload or processing: check destination platform before retry' WHERE status IN ('Uploading','Instagram Checking') AND started_at < now()-interval '30 minutes'")
  workers=(process_job,process_facebook,process_instagram)
  # Rotate first priority on each scheduler tick so one platform cannot starve the others.
  start=datetime.now(timezone.utc).minute % len(workers)
@@ -566,7 +570,7 @@ def cleanup():
  if mode not in ('files','history'): abort(400)
  with db() as c:
   c.execute('LOCK TABLE thunder_jobs IN EXCLUSIVE MODE')
-  rows=c.execute("SELECT * FROM thunder_jobs WHERE profile_id=%s AND status IN ('Uploaded public','Published') AND (youtube_id IS NOT NULL OR facebook_id IS NOT NULL) FOR UPDATE",(ident,)).fetchall()
+  rows=c.execute("SELECT * FROM thunder_jobs WHERE profile_id=%s AND status IN ('Uploaded public','Published','Published to Instagram') AND (youtube_id IS NOT NULL OR facebook_id IS NOT NULL OR instagram_id IS NOT NULL) FOR UPDATE",(ident,)).fetchall()
   for r in rows:
    if not r['file_cleaned'] and r['file'].startswith('videos/') and not c.execute('SELECT 1 FROM thunder_jobs WHERE file=%s AND id<>%s AND NOT file_cleaned',(r['file'],r['id'])).fetchone():
     storage().delete_object(Bucket=bucket(),Key=r['file'])
