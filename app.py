@@ -3,6 +3,8 @@ import requests
 from engine import PublishError, meta_result, reel_status, validate_upload_url, disk_guard, allocate_slots
 from smart import TitleHistory
 from smart_reschedule import plan_overdue, fingerprint
+from dispatch import due_tasks, claim_profile
+from psycopg.types.json import Jsonb
 from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request as GoogleRequest
 from googleapiclient.errors import HttpError
@@ -98,6 +100,9 @@ with db() as c:
  c.execute("ALTER TABLE thunder_jobs ADD COLUMN IF NOT EXISTS checked_at TIMESTAMPTZ")
  c.execute("ALTER TABLE thunder_jobs ADD COLUMN IF NOT EXISTS publish_stage TEXT")
  c.execute("CREATE TABLE IF NOT EXISTS thunder_health(platform TEXT PRIMARY KEY,last_run TIMESTAMPTZ,result TEXT)")
+ c.execute("CREATE TABLE IF NOT EXISTS thunder_profile_health(profile_id TEXT,platform TEXT,last_run TIMESTAMPTZ,result TEXT,PRIMARY KEY(profile_id,platform))")
+ c.execute("CREATE TABLE IF NOT EXISTS thunder_dispatch(id INTEGER PRIMARY KEY,lease TEXT,expires TIMESTAMPTZ,tasks JSONB NOT NULL DEFAULT '[]'::jsonb)")
+ c.execute("INSERT INTO thunder_dispatch(id) VALUES(1) ON CONFLICT DO NOTHING")
  c.execute("CREATE TABLE IF NOT EXISTS thunder_account_health(profile_id TEXT,platform TEXT,reason TEXT NOT NULL,PRIMARY KEY(profile_id,platform))")
  c.execute("CREATE TABLE IF NOT EXISTS thunder_notifications(id BIGSERIAL PRIMARY KEY,profile_id TEXT NOT NULL,kind TEXT NOT NULL,message TEXT NOT NULL,created TIMESTAMPTZ DEFAULT now(),seen BOOLEAN DEFAULT FALSE)")
  c.execute("CREATE INDEX IF NOT EXISTS thunder_due_v15 ON thunder_jobs(platform,status,scheduled)")
@@ -118,8 +123,10 @@ def telegram(message):
   if not response.ok: app.logger.warning('Telegram notification failed (HTTP %s)',response.status_code)
  except Exception: app.logger.warning('Telegram notification delivery failed')
 
-def record_health(platform,result):
- with db() as c: c.execute('INSERT INTO thunder_health VALUES(%s,now(),%s) ON CONFLICT(platform) DO UPDATE SET last_run=now(),result=EXCLUDED.result',(platform,result))
+def record_health(platform,result,profile=None):
+ with db() as c:
+  c.execute('INSERT INTO thunder_health VALUES(%s,now(),%s) ON CONFLICT(platform) DO UPDATE SET last_run=now(),result=EXCLUDED.result',(platform,result))
+  if profile: c.execute('INSERT INTO thunder_profile_health VALUES(%s,%s,now(),%s) ON CONFLICT(profile_id,platform) DO UPDATE SET last_run=now(),result=EXCLUDED.result',(profile,platform,result))
 
 def finish_job(r,status,message=None,remote_id=None,remote_column=None,block=False):
  with db() as c:
@@ -246,7 +253,7 @@ def facebook_disconnect():
  with db() as c: c.execute('DELETE FROM thunder_facebook WHERE profile_id=%s',(ident,))
  return back(ident,'accounts')
 
-def process_facebook(ident=None,profile=None):
+def process_facebook(ident=None,profile=None,due_id=None):
  with db() as c:
   sql="""SELECT * FROM thunder_jobs j WHERE platform='Facebook' AND status IN ('Pending','Due - API not connected') AND facebook_id IS NULL AND NOT file_cleaned AND EXISTS(SELECT 1 FROM thunder_facebook f WHERE f.profile_id=j.profile_id) AND NOT EXISTS(SELECT 1 FROM thunder_account_health h WHERE h.profile_id=j.profile_id AND h.platform='Facebook')"""
   args=[]
@@ -255,8 +262,11 @@ def process_facebook(ident=None,profile=None):
   else:
    sql+=" AND status='Pending' AND auto_enabled AND scheduled<=%s"; args.append(datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M'))
    if profile: sql+=' AND profile_id=%s'; args.append(profile)
+   if due_id: sql+=' AND id=%s'; args.append(due_id)
+  sql+=" AND NOT EXISTS(SELECT 1 FROM thunder_jobs u WHERE u.profile_id=j.profile_id AND u.platform=j.platform AND u.status='Uploading')"
   r=c.execute(sql+' ORDER BY scheduled,id LIMIT 1 FOR UPDATE SKIP LOCKED',args).fetchone()
   if not r: return 'no_job'
+  if not claim_profile(c,r): return 'profile_busy'
   t=c.execute('SELECT * FROM thunder_facebook WHERE profile_id=%s',(r['profile_id'],)).fetchone()
   if not t: return 'not_connected'
   c.execute("UPDATE thunder_jobs SET status='Uploading',attempts=attempts+1,started_at=now(),publish_stage='preflight' WHERE id=%s",(r['id'],))
@@ -377,13 +387,14 @@ def youtube_callback():
   c.execute('INSERT INTO thunder_connections VALUES(%s,%s) ON CONFLICT(profile_id) DO UPDATE SET token=EXCLUDED.token',(ident,token))
   c.execute("DELETE FROM thunder_account_health WHERE profile_id=%s AND platform='YouTube'",(ident,))
  return back(ident,'accounts')
-def process_job(ident=None, manual=False, kids=None, description='',profile=None):
+def process_job(ident=None, manual=False, kids=None, description='',profile=None,due_id=None):
  with db() as c:
   if manual:
    r=c.execute("SELECT * FROM thunder_jobs WHERE id=%s AND platform='YouTube' AND status IN ('Pending','Due - API not connected') AND youtube_id IS NULL AND NOT file_cleaned AND profile_id=%s AND NOT EXISTS(SELECT 1 FROM thunder_account_health h WHERE h.profile_id=thunder_jobs.profile_id AND h.platform='YouTube') FOR UPDATE SKIP LOCKED",(ident,profile)).fetchone()
   else:
-   r=c.execute("SELECT * FROM thunder_jobs WHERE platform='YouTube' AND EXISTS (SELECT 1 FROM thunder_connections t WHERE t.profile_id=thunder_jobs.profile_id) AND NOT EXISTS(SELECT 1 FROM thunder_account_health h WHERE h.profile_id=thunder_jobs.profile_id AND h.platform='YouTube') AND auto_enabled AND kids IS NOT NULL AND status='Pending' AND NOT file_cleaned AND youtube_id IS NULL AND scheduled<=%s AND (%s::text IS NULL OR profile_id=%s) ORDER BY scheduled LIMIT 1 FOR UPDATE SKIP LOCKED",(datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M'),profile,profile)).fetchone()
+   r=c.execute("SELECT * FROM thunder_jobs WHERE platform='YouTube' AND EXISTS (SELECT 1 FROM thunder_connections t WHERE t.profile_id=thunder_jobs.profile_id) AND NOT EXISTS(SELECT 1 FROM thunder_account_health h WHERE h.profile_id=thunder_jobs.profile_id AND h.platform='YouTube') AND auto_enabled AND kids IS NOT NULL AND status='Pending' AND NOT file_cleaned AND youtube_id IS NULL AND scheduled<=%s AND (%s::text IS NULL OR profile_id=%s) AND (%s::text IS NULL OR id=%s) AND NOT EXISTS(SELECT 1 FROM thunder_jobs u WHERE u.profile_id=thunder_jobs.profile_id AND u.platform=thunder_jobs.platform AND u.status='Uploading') ORDER BY scheduled,id LIMIT 1 FOR UPDATE SKIP LOCKED",(datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M'),profile,profile,due_id,due_id)).fetchone()
   if not r: return 'no_job'
+  if not claim_profile(c,r): return 'profile_busy'
   t=c.execute('SELECT token FROM thunder_connections WHERE profile_id=%s',(r['profile_id'],)).fetchone()
   if not t: return 'not_connected'
   ident=r['id']
@@ -418,25 +429,77 @@ def youtube_publish(ident):
  result=process_job(ident,True,request.form['kids']=='yes',request.form.get('description',''),profile_id())
  if result in ('not_connected','no_job','old_file'): abort(400,result)
  return back(request.form.get('profile','default'))
-def run_platform(platform,profile=None):
+def run_platform(platform,profile=None,due_id=None):
  sweep_stale_temp()
  with db() as c:
   # Mark stale in-flight work for review (never automatically retry an ambiguous publication).
   stale=c.execute("UPDATE thunder_jobs SET status='Needs review',error='Interrupted upload: inspect destination before rescheduling' WHERE status='Uploading' AND started_at < now()-interval '30 minutes' RETURNING *").fetchall()
   for r in stale: notice(c,r['profile_id'],'error','Interrupted upload — '+r['title'])
  try:
-  if platform=='YouTube': result=process_job(profile=profile)
-  elif platform=='Facebook': result=process_facebook(profile=profile)
+  if platform=='YouTube': result=process_job(profile=profile,due_id=due_id)
+  elif platform=='Facebook': result=process_facebook(profile=profile,due_id=due_id)
   elif platform=='Verify': result='checked_'+str(verify_facebook(profile=profile))
   else: raise ValueError('Unknown platform')
  except Exception as e:
   app.logger.warning('Scheduler %s: %s',platform,type(e).__name__); result='scheduler_error'
- record_health(platform,result)
+ record_health(platform,result,profile)
  return result
+
+DISPATCH_PATHS={'/scheduler/run','/scheduler/dispatch/start','/scheduler/dispatch/task','/scheduler/dispatch/finish'}
+
+@app.post('/scheduler/dispatch/start')
+def dispatch_start():
+ with db() as c:
+  row=c.execute("SELECT lease,expires FROM thunder_dispatch WHERE id=1 FOR UPDATE").fetchone()
+  now=datetime.now(timezone.utc)
+  if row['lease'] and row['expires'] and row['expires']>now:
+   return {'result':'dispatch_busy','tasks':[]}
+  # An interrupted process must be marked for inspection rather than retried.
+  stale=c.execute("UPDATE thunder_jobs SET status='Needs review',error='Interrupted upload: inspect destination before rescheduling' WHERE status='Uploading' AND started_at < now()-interval '30 minutes' RETURNING *").fetchall()
+  for r in stale: notice(c,r['profile_id'],'error','Interrupted upload — '+r['title'])
+  tasks=due_tasks(c,now)
+  lease=secrets.token_urlsafe(24) if tasks else None
+  c.execute("UPDATE thunder_dispatch SET lease=%s,expires=now()+interval '15 minutes',tasks=%s WHERE id=1",(lease,Jsonb(tasks)))
+  c.execute("INSERT INTO thunder_health VALUES('Dispatch',now(),%s) ON CONFLICT(platform) DO UPDATE SET last_run=now(),result=EXCLUDED.result",('queued_'+str(len(tasks)),))
+ return {'result':'ready' if tasks else 'no_due_jobs','lease':lease,'tasks':tasks}
+
+@app.post('/scheduler/dispatch/task')
+def dispatch_task():
+ data=request.get_json(silent=True)
+ if not isinstance(data,dict): abort(400,'Invalid task')
+ lease=data.get('lease'); task=data.get('task')
+ if not isinstance(lease,str) or not isinstance(task,dict) or set(task)!= {'platform','profile','job'}: abort(400,'Invalid task')
+ with db() as c:
+  row=c.execute("SELECT lease,expires,tasks FROM thunder_dispatch WHERE id=1 FOR UPDATE").fetchone()
+  if not row['lease'] or row['lease']!=lease or row['expires']<=datetime.now(timezone.utc): abort(409,'Dispatch expired')
+  if task not in row['tasks']: abort(409,'Already claimed or unknown task')
+  remaining=[x for x in row['tasks'] if x!=task]
+  c.execute('UPDATE thunder_dispatch SET tasks=%s WHERE id=1',(Jsonb(remaining),))
+ # No task can select a different job: if the queued job was already handled
+ # or moved to a future time, the due filter returns no_job, never publishes it.
+ result=run_platform(task['platform'],task['profile'],task['job'])
+ return {'platform':task['platform'],'profile':task['profile'],'result':result},502 if result=='scheduler_error' else 200
+
+@app.post('/scheduler/dispatch/finish')
+def dispatch_finish():
+ data=request.get_json(silent=True)
+ if not isinstance(data,dict): abort(400,'Invalid lease')
+ lease=data.get('lease')
+ if not isinstance(lease,str): abort(400,'Invalid lease')
+ with db() as c:
+  row=c.execute("SELECT lease,tasks FROM thunder_dispatch WHERE id=1 FOR UPDATE").fetchone()
+  if row['lease']!=lease: return {'result':'already_finished'}
+  remaining=len(row['tasks'])
+  c.execute("UPDATE thunder_dispatch SET lease=NULL,expires=NULL,tasks='[]'::jsonb WHERE id=1")
+  c.execute("INSERT INTO thunder_health VALUES('Dispatch',now(),%s) ON CONFLICT(platform) DO UPDATE SET last_run=now(),result=EXCLUDED.result",('finished' if not remaining else 'remaining_next_tick_'+str(remaining),))
+ return {'result':'finished','remaining':remaining}
 
 @app.post('/scheduler/run')
 def scheduler_run():
  platform=request.args.get('platform')
+ # Do not run a legacy global tick while a coordinated batch is active.
+ with db() as c:
+  if c.execute("SELECT 1 FROM thunder_dispatch WHERE id=1 AND lease IS NOT NULL AND expires>now()").fetchone(): return {'platform':platform,'result':'dispatch_busy'}
  if platform not in (None,'YouTube','Facebook','Verify'): abort(400)
  if not platform:
   # Legacy callers still work: choose the least recently triggered platform.
@@ -449,7 +512,7 @@ def scheduler_run():
 @app.before_request
 def auth():
  if request.method=='GET' and request.path in ('/privacy','/terms','/data-deletion'): return
- if request.path=='/scheduler/run':
+ if request.path in DISPATCH_PATHS:
   token=os.getenv('SCHEDULER_TOKEN','')
   if not token or not secrets.compare_digest(request.headers.get('Authorization',''),'Bearer '+token): abort(401)
   return
@@ -459,8 +522,16 @@ def auth():
  if not a or not secrets.compare_digest(a.username or '', 'admin') or not secrets.compare_digest(a.password or '',password): return ('Login required',401,{'WWW-Authenticate':'Basic realm="Thunder"'})
 @app.before_request
 def csrf():
- if request.method=='POST' and request.path!='/scheduler/run':
+ if request.method=='POST' and request.path not in DISPATCH_PATHS:
   if not session.get('csrf') or not secrets.compare_digest(session['csrf'],request.form.get('csrf','')): abort(403,'Refresh page and try again')
+def overview_counts(rows):
+ groups={'Pending':('Pending','Due - API not connected'),'Published':('Uploaded public','Published'),
+         'Failed':('Needs review','Failed'),'Submitted':('Submitted to Facebook',),
+         'Uploading':('Uploading',),'Private':('Uploaded private','Uploaded private Video')}
+ counts={name:sum(r['status'] in states for r in rows) for name,states in groups.items()}
+ counts['Other']=len(rows)-sum(counts.values())
+ return counts
+
 @app.get('/')
 def home():
  session.setdefault('csrf',secrets.token_hex(32))
@@ -471,10 +542,10 @@ def home():
   connected=bool(c.execute('SELECT profile_id FROM thunder_connections WHERE profile_id=%s',(active,)).fetchone())
  with db() as c:
   facebook=c.execute('SELECT page_id,page_name FROM thunder_facebook WHERE profile_id=%s',(active,)).fetchone()
-  health=c.execute('SELECT * FROM thunder_health ORDER BY platform').fetchall()
+  health=c.execute("SELECT platform,last_run,result FROM thunder_profile_health WHERE profile_id=%s UNION ALL SELECT platform,last_run,result FROM thunder_health WHERE platform='Dispatch' ORDER BY platform",(active,)).fetchall()
   account_health={r['platform']:r['reason'] for r in c.execute('SELECT * FROM thunder_account_health WHERE profile_id=%s',(active,)).fetchall()}
   unread=c.execute('SELECT count(*) AS n FROM thunder_notifications WHERE profile_id=%s AND NOT seen',(active,)).fetchone()['n']
- return render_template('index.html',health=health,account_health=account_health,unread=unread,disk_free=shutil.disk_usage(tempfile.gettempdir()).free//1048576,facebook=facebook,rows=rows, connected=connected, profiles=profiles, active=active, counts={k:sum(r['status'] in states for r in rows) for k,states in [('Pending',('Pending','Due - API not connected')),('Published',('Uploaded public','Published')),('Failed',('Needs review','Failed'))]})
+ return render_template('index.html',health=health,account_health=account_health,unread=unread,disk_free=shutil.disk_usage(tempfile.gettempdir()).free//1048576,facebook=facebook,rows=rows, connected=connected, profiles=profiles, active=active, counts=overview_counts(rows))
 @app.post('/smart/preview')
 def smart_preview():
  profile=profile_id()
@@ -751,7 +822,7 @@ def cleanup():
 @app.errorhandler(400)
 @app.errorhandler(409)
 def friendly_error(error):
- if request.path.startswith(('/smart/','/topics/')): return {'error':error.description},error.code
+ if request.path.startswith(('/smart/','/topics/','/scheduler/')): return {'error':error.description},error.code
  return render_template('error.html',message=error.description,profile=request.values.get('profile','default')),error.code
 
 if __name__=='__main__': app.run(port=int(os.getenv('PORT','5000')))

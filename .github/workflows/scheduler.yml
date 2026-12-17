@@ -1,26 +1,20 @@
 name: Thunder scheduler
 on:
   schedule:
-    - cron: '2-59/5 * * * *'
+    - cron: '2-59/10 * * * *'
   workflow_dispatch:
-permissions: {}
+permissions:
+  contents: read
 concurrency:
   group: thunder-scheduler
   cancel-in-progress: false
 jobs:
   tick:
     runs-on: ubuntu-latest
-    timeout-minutes: 9
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        platform: [Facebook, YouTube, Verify]
+    timeout-minutes: 16
     steps:
-      - name: Process platform
+      - uses: actions/checkout@v4
+      - name: Dispatch every eligible profile
         env:
-          TOKEN: ${{ secrets.SCHEDULER_TOKEN }}
-          PLATFORM: ${{ matrix.platform }}
-        run: |
-          test -n "$TOKEN"
-          curl --fail-with-body --silent --show-error --max-time 420 -X POST -H "Authorization: Bearer $TOKEN" "https://happyworkers.autos/scheduler/run?platform=$PLATFORM"
+          SCHEDULER_TOKEN: ${{ secrets.SCHEDULER_TOKEN }}
+        run: python3 scripts/dispatch_tick.py

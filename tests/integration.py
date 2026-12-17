@@ -151,6 +151,58 @@ try:
    assert byid['new-late-b']['status']=='Needs review' and not byid['new-late-b']['auto_enabled']
    assert byid['new-late-a']['file']=='videos/new-late-a.mp4' and byid['new-late-a']['title']=='new-late-a'
   assert client.get('/?profile=smart-test',headers=auth).status_code==200
+ # All-profile dispatch across both platforms, preserving future work.
+ with a.db() as c:
+  for profile in ('dispatch-a','dispatch-b','dispatch-block','dispatch-busy'):
+   c.execute('INSERT INTO thunder_profiles VALUES(%s,%s)',(profile,profile))
+   token=a.cipher().encrypt(b'mock-credential').decode()
+   c.execute('INSERT INTO thunder_connections VALUES(%s,%s)',(profile,token))
+   c.execute('INSERT INTO thunder_facebook VALUES(%s,%s,%s,%s)',(profile,'123',profile,token))
+   for plat in ('YouTube','Facebook'):
+    for suffix in ('first','second','future'):
+     when='2020-01-01T00:00' if suffix=='first' else '2020-01-01T00:01' if suffix=='second' else future
+     seed(profile+'-'+plat+'-'+suffix,plat,scheduled=when,profile=profile)
+  c.execute("INSERT INTO thunder_account_health VALUES('dispatch-block','YouTube','mock blocked')")
+  seed('dispatch-busy-upload','Facebook',status='Uploading',profile='dispatch-busy')
+  c.execute("UPDATE thunder_jobs SET started_at=now() WHERE id='dispatch-busy-upload'")
+  seed('dispatch-a-submitted','Facebook',status='Submitted to Facebook',fb='reel-test',profile='dispatch-a')
+ assert client.post('/scheduler/dispatch/start').status_code==401
+ start=client.post('/scheduler/dispatch/start',headers=scheduler)
+ assert start.status_code==200,start.get_data(as_text=True)
+ batch=start.json; lease=batch['lease']
+ assert client.post('/scheduler/dispatch/start',headers=scheduler).json['result']=='dispatch_busy'
+ assert client.post('/scheduler/run?platform=Facebook',headers=scheduler).json['result']=='dispatch_busy'
+ dispatch_tasks=[t for t in batch['tasks'] if t['profile'].startswith('dispatch-')]
+ expected={(p,pt,p+'-'+pt+'-first') for p in ('dispatch-a','dispatch-b','dispatch-block','dispatch-busy') for pt in ('YouTube','Facebook') if (p,pt) not in (('dispatch-block','YouTube'),('dispatch-busy','Facebook'))}
+ expected.add(('dispatch-a','Verify',None))
+ assert {(t['profile'],t['platform'],t['job']) for t in dispatch_tasks}==expected,dispatch_tasks
+ # No future job, wrong lease or duplicate task is ever processed by a batch.
+ task=next(t for t in dispatch_tasks if t['profile']=='dispatch-a' and t['platform']=='YouTube')
+ def send(t,secret=lease):
+  return client.post('/scheduler/dispatch/task',headers=scheduler,json={'lease':secret,'task':t})
+ assert send(task,'wrong').status_code==409
+ assert send({**task,'job':'dispatch-a-YouTube-future'}).status_code==409
+ assert a.process_job(profile='dispatch-a',due_id='dispatch-a-YouTube-future')=='no_job'
+ assert a.process_facebook(profile='dispatch-a',due_id='dispatch-a-Facebook-future')=='no_job'
+ with patch.object(a,'process_job',return_value='uploaded_public') as yt,patch.object(a,'process_facebook',return_value='facebook_submitted') as fb,patch.object(a,'verify_facebook',return_value=1) as verify:
+  for t in dispatch_tasks:
+   answer=send(t); assert answer.status_code==200,answer.get_data(as_text=True)
+   assert send(t).status_code==409
+   if t['platform']=='YouTube': yt.assert_called_with(profile=t['profile'],due_id=t['job'])
+   elif t['platform']=='Facebook': fb.assert_called_with(profile=t['profile'],due_id=t['job'])
+   else: verify.assert_called_with(profile=t['profile'])
+ assert client.post('/scheduler/dispatch/finish',headers=scheduler,json={'lease':lease}).json['result']=='finished'
+ assert client.post('/scheduler/dispatch/finish',headers=scheduler,json={'lease':lease}).json['result']=='already_finished'
+ with a.db() as c:
+  from dispatch import claim_profile
+  assert not claim_profile(c,{'profile_id':'dispatch-busy','platform':'Facebook'})
+  assert claim_profile(c,{'profile_id':'dispatch-busy','platform':'YouTube'})
+  assert c.execute("SELECT COUNT(*) AS n FROM thunder_profile_health WHERE profile_id LIKE 'dispatch-%'").fetchone()['n']==len(dispatch_tasks)
+  assert c.execute("SELECT COUNT(*) AS n FROM thunder_jobs WHERE id LIKE 'dispatch-%-future' AND status='Pending' AND scheduled=%s",(future,)).fetchone()['n']==8
+ counts=a.overview_counts([{'status':status} for status in ('Pending','Published','Submitted to Facebook','Uploading','Needs review','Uploaded private','New status')])
+ assert sum(counts.values())==7 and all(v==1 for v in counts.values()),counts
+ assert client.get('/?profile=dispatch-a',headers=auth).status_code==200
+ print('PASS: all-profile dispatch, platform independence, blocked/busy exclusion, exact task and future-job safety, lease/replay guards, profile health, complete overview counts.')
  print('PASS: Smart reschedule authorization, profile isolation, read-only preview, signed stale/replay checks, no publishing, future preservation, duplicates paused, safe atomic application.')
  print('PASS: legacy migration/token decryption, real PostgreSQL, authorization/CSRF, Facebook submit + verify, independent scheduler, reschedule, unique dual-platform titles + duplicate rejection, auth blocking, notifications and dashboard.')
 finally:

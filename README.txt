@@ -1,10 +1,58 @@
-THUNDERAUTO V15.1 — Deployment and Recovery Guide
+THUNDERAUTO V15.2 — Deployment and Recovery Guide
 ===============================================
 IMPORTANT: This is an upgrade of the uploaded V14 application, not a new
 database. Back up your PostgreSQL database and old GitHub code before deploying.
 Do NOT delete your old Render service or disconnect existing social accounts
 until you have verified the upgraded service. No real social posts were made
 during testing. The following steps are for your own authorized channels/Pages.
+
+NEW IN V15.2 — ALL-PROFILE AUTOMATIC SCHEDULER
+------------------------------------------------
+Each connected workspace has independent due YouTube and Facebook work. One
+eligible due job per profile/platform is dispatched per batch, oldest first.
+Future jobs, disabled/manual-only jobs, blocked accounts, known remote IDs,
+and in-flight uploads are not automatically published. Facebook submissions
+are checked separately for confirmed publishing. All existing database data,
+account tokens, schedules, title memory and R2 files are retained.
+The dispatcher prioritizes profiles that ran least recently, up to 14 per
+upload platform and 12 verification groups per batch. Two task requests run
+concurrently. Unprocessed due work is picked up in a later cycle. This is not
+a guarantee of minute-exact publishing during host sleep, long uploads, API
+outages, quotas or a large backlog. Do not manually publish future videos to
+compensate for a late scheduler.
+
+SET UP THE PRIMARY CLOUDFLARE 1-MINUTE CRON (after deploying V15.2)
+1) In Render, confirm the Start Command is:
+     gunicorn --timeout 420 --threads 3 app:app
+2) Open your Cloudflare dashboard -> Workers & Pages -> your scheduler Worker.
+   If you do not have a scheduler Worker, create a dedicated Worker.
+   Do not overwrite a Worker that serves your website or other applications.
+3) Edit code, replace the scheduler-only Worker code with the complete file
+   cloudflare/scheduler-worker.js from this ZIP, and deploy. The Worker calls
+   https://happyworkers.autos (not a new domain).
+4) Worker Settings -> Variables and Secrets -> add/retain the secret
+   SCHEDULER_TOKEN. It must be EXACTLY your existing Render SCHEDULER_TOKEN.
+   Never put the secret in source code, chat, screenshots or GitHub files.
+5) Worker Settings -> Triggers / Cron Triggers -> add or retain one cron:
+     * * * * *
+   Delete any obsolete scheduler-only trigger/Worker that calls the old
+   /scheduler/run endpoint once you have deployed and verified this Worker.
+6) Wait for the trigger to propagate. In Worker logs, look for per-profile
+   Facebook/YouTube/Verify results. In ThunderAuto, choose each profile and
+   check Scheduler activity and Schedule. A Dispatch heartbeat shows a batch
+   scan, not proof that every upload succeeded. "facebook_submitted" means
+   Meta accepted the request; "Published" requires the later verification.
+7) GitHub Actions now runs a coordinated backup batch about every 10 minutes
+   (GitHub may delay schedules). Keep its existing SCHEDULER_TOKEN secret.
+   Cloudflare and GitHub share a database lease; overlapping batches skip
+   with dispatch_busy. A failed or interrupted batch releases its lease or
+   it expires after 15 minutes. An interrupted upload is paused for review
+   instead of blindly retrying. Do not repeatedly press Run workflow.
+
+No account reconnect is needed solely for this update if the original database,
+APP_SECRET_KEY, R2 and OAuth credentials are unchanged and tokens remain valid.
+Create a distinct profile for every Facebook Page/YouTube channel you intend to
+manage and make sure it is connected. Only connected, eligible work is dispatched.
 
 NEW IN V15.1 — SMART BULK RESCHEDULE (OVERDUE)
 -----------------------------------------------
@@ -42,7 +90,7 @@ NEW IN V15.1 — SMART BULK RESCHEDULE (OVERDUE)
    No external API is called; actual object availability is checked when the
    existing publishing engine runs. A missing R2 object still needs reupload.
 7) Confirm the new times in Schedule. The existing GitHub Actions scheduler
-   runs the jobs as usual; no environment variable or OAuth changes required.
+   runs the jobs as a backup; install the Cloudflare Worker above for primary scheduling.
    Run the feature separately for each profile. If you want to prevent any
    backlog jobs being published while you review, temporarily disable the
    existing GitHub workflow, apply the plan, and re-enable it afterwards.
@@ -67,10 +115,9 @@ NEW IN V15.1 — SMART BULK RESCHEDULE (OVERDUE)
 
 2. FIX FACEBOOK AUTO POSTING
 ----------------------------
-The original scheduler processed Facebook only when no YouTube job was due.
-V15 runs separate scheduler requests for Facebook, YouTube and verification.
-The provided workflow runs approximately every five minutes, subject to GitHub
-scheduling delays. It processes at most one due upload per platform per cycle.
+V15.2 dispatches due jobs per profile independently for Facebook and YouTube.
+The Cloudflare 1-minute cron is the primary scheduler and GitHub Actions is the
+coordinated backup. See the setup instructions at the top of this guide.
 
 GitHub -> repository -> Actions -> Thunder scheduler -> Run workflow.
 If Actions is disabled, enable the existing workflow. Make sure it is on main.
@@ -200,6 +247,10 @@ read-only preview, profile isolation, duplicate holds, signed preview, stale/rep
 rejection, atomic application, and responsive browser controls using test data.
 The live Render, Cloudflare, Google and Meta accounts were not accessed. Staging
 and the single-video acceptance test above are necessary before relying on it.
+V15.2: see tests/test_dispatch.py for isolated dispatch logic tests and
+tests/integration.py for expanded PostgreSQL endpoint integration coverage.
+The updated PostgreSQL integration tests require a real test database;
+verify them in staging before depending on the new scheduler.
 The exact old scheduler failure was not proven by the earlier logs; check Github
 Actions result and Render log if the upgraded scheduler returns an error.
 
