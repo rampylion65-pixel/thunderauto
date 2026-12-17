@@ -1,0 +1,31 @@
+<div class="page" id="bulk-reschedule">
+  <section>
+    <div class="row between">
+      <div><h2>Smart Bulk Reschedule</h2><p>Move overdue automatic jobs into available posting slots without touching future schedules.</p></div>
+      <a class="linkbutton" href="#schedule">View schedule →</a>
+    </div>
+    <div class="formgrid">
+      <div class="panel"><h3>Scope</h3><strong>Overdue + eligible failed videos</strong><p>Active profile only. Future, published, submitted and in-progress videos stay unchanged.</p></div>
+      <div class="panel"><h3>Schedule mode</h3><strong>Smart · 2 per platform per day</strong><p>06:30 AM and 05:30 PM IST. Existing slots have priority; unused slots are filled from today or the next available day.</p></div>
+    </div>
+    <label><input type="checkbox" id="bulkLegacy"> Include old failed jobs with no remote ID — I have personally checked that every such video was never published.</label>
+    <p class="muted">Uncertain in-flight failures and known remote IDs remain protected. Overdue unsafe automatic jobs are shown separately as paused for review. Original titles and source files are retained.</p>
+    <div class="toolbar"><button type="button" id="bulkPreview">Preview smart schedule</button></div>
+    <p id="bulkMessage" role="status" aria-live="polite"></p>
+  </section>
+  <section id="bulkResult" hidden>
+    <h2>Review proposed changes</h2>
+    <div class="stats">
+      <div class="stat"><small>Moving</small><strong id="bulkMoved">0</strong></div>
+      <div class="stat"><small>Paused for review</small><strong id="bulkHeld">0</strong></div>
+      <div class="stat"><small>Skipped</small><strong id="bulkSkipped">0</strong></div>
+      <div class="stat"><small>Future slots preserved</small><strong id="bulkFuture">0</strong></div>
+    </div>
+    <div class="scroll"><table class="bulk-preview-table"><thead><tr><th>Video / platform</th><th>Old schedule (IST)</th><th>New schedule (IST)</th></tr></thead><tbody id="bulkMoveRows"></tbody></table></div>
+    <div id="bulkHoldBox" hidden><h3 style="margin-top:22px">Will be paused for review</h3><p>These overdue automatic jobs are unsafe to publish. Applying will turn off auto publishing for them and set Needs review. No files will be deleted.</p><div id="bulkHoldRows"></div></div>
+    <div id="bulkSkipBox" hidden><h3 style="margin-top:22px">Skipped — unchanged</h3><div id="bulkSkipRows"></div></div>
+    <p>Preview is read-only; the scheduler may continue in the background. If jobs change, the preview must be regenerated. Actual R2 file availability is checked during publishing.</p>
+    <label><input type="checkbox" id="bulkConfirm"> I reviewed this preview and approve these schedule changes and safety pauses.</label>
+    <button type="button" id="bulkApply" disabled>Apply smart reschedule</button>
+  </section>
+</div>

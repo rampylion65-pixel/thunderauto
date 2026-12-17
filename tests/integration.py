@@ -97,6 +97,61 @@ try:
   assert client.post('/notifications/read',headers=auth,data={'csrf':csrf,'profile':'default'}).status_code==200
   assert client.get('/notifications?profile=default',headers=auth).json['unread']==0
   assert client.get('/',headers=auth).status_code==200
+ # Smart reschedule uses the active profile only; no remote API calls.
+ from smart_reschedule import stamp
+ future_ist=(datetime.now(IST)+timedelta(days=1)).replace(hour=6,minute=30,second=0,microsecond=0)
+ future=stamp(future_ist)
+ with a.db() as c:
+  c.execute("INSERT INTO thunder_profiles(id,name) VALUES('smart-test','Smart Test'),('other-test','Other Test')")
+  def seed(id,platform='YouTube',scheduled='2020-01-01T00:00',status='Pending',source=None,stage=None,yt=None,fb=None,profile='smart-test'):
+   c.execute("""INSERT INTO thunder_jobs(id,title,platform,scheduled,file,status,auto_enabled,kids,profile_id,publish_stage,youtube_id,facebook_id)
+    VALUES(%s,%s,%s,%s,%s,%s,true,false,%s,%s,%s,%s)""",(id,id,platform,scheduled,source or 'videos/'+id+'.mp4',status,profile,stage,yt,fb))
+  seed('new-late-a')
+  seed('new-late-b',source='videos/new-late-a.mp4')
+  seed('new-fb','Facebook',source='videos/new-late-a.mp4')
+  seed('new-future',scheduled=future)
+  seed('new-failed-safe',status='Needs review',stage='preflight')
+  seed('new-failed-unclear',status='Needs review',stage='submitting')
+  seed('new-published',status='Uploaded public',yt='published-yt')
+  seed('new-submitted','Facebook',status='Submitted to Facebook',fb='submitted-fb')
+  seed('new-other',profile='other-test')
+  seed('new-racing')
+ data={'csrf':csrf,'profile':'smart-test'}
+ assert client.post('/smart/reschedule/preview',headers=auth,data={'profile':'smart-test'}).status_code==403
+ assert client.post('/smart/reschedule/apply',headers=auth,data={**data,'confirm':'yes','token':'forged'}).status_code==409
+ with patch.object(a,'process_job',side_effect=AssertionError('Cannot publish while rescheduling')),patch.object(a,'process_facebook',side_effect=AssertionError('Cannot publish while rescheduling')),patch.object(a,'storage',side_effect=AssertionError('Smart reschedule must not call R2')):
+  first=client.post('/smart/reschedule/preview',headers=auth,data=data); assert first.status_code==200,first.get_data(as_text=True)
+  plan=first.json['plan']
+  assert {x['id'] for x in plan['moves']}=={'new-late-a','new-fb','new-failed-safe','new-racing'},plan
+  assert {x['id'] for x in plan['holds']}=={'new-late-b'},plan
+  assert {x['id'] for x in plan['skipped']}=={'new-failed-unclear'},plan
+  assert plan['future_preserved']==1
+  with a.db() as c:
+   assert c.execute("SELECT scheduled FROM thunder_jobs WHERE id='new-late-a'").fetchone()['scheduled']=='2020-01-01T00:00'
+   c.execute("UPDATE thunder_jobs SET status='Uploading' WHERE id='new-racing'")
+  stale=client.post('/smart/reschedule/apply',headers=auth,data={**data,'confirm':'yes','token':first.json['token']})
+  assert stale.status_code==409,stale.get_data(as_text=True)
+  second=client.post('/smart/reschedule/preview',headers=auth,data=data)
+  assert second.status_code==200
+  # Wrong profile and missing consent cannot apply.
+  assert client.post('/smart/reschedule/apply',headers=auth,data={**data,'profile':'other-test','confirm':'yes','token':second.json['token']}).status_code==409
+  assert client.post('/smart/reschedule/apply',headers=auth,data={**data,'token':second.json['token']}).status_code==400
+  applied=client.post('/smart/reschedule/apply',headers=auth,data={**data,'confirm':'yes','token':second.json['token']})
+  assert applied.status_code==200,applied.get_data(as_text=True)
+  assert applied.json['moved']==3 and applied.json['held']==1
+  assert client.post('/smart/reschedule/apply',headers=auth,data={**data,'confirm':'yes','token':second.json['token']}).status_code==409
+  with a.db() as c:
+   byid={r['id']:r for r in c.execute("SELECT * FROM thunder_jobs WHERE id LIKE 'new-%'").fetchall()}
+   for e in second.json['plan']['moves']: assert byid[e['id']]['scheduled']==e['scheduled'] and byid[e['id']]['status']=='Pending'
+   assert byid['new-future']['scheduled']==future
+   assert byid['new-other']['scheduled']=='2020-01-01T00:00'
+   assert byid['new-racing']['status']=='Uploading'
+   assert byid['new-published']['youtube_id']=='published-yt' and byid['new-published']['status']=='Uploaded public'
+   assert byid['new-submitted']['facebook_id']=='submitted-fb' and byid['new-submitted']['status']=='Submitted to Facebook'
+   assert byid['new-late-b']['status']=='Needs review' and not byid['new-late-b']['auto_enabled']
+   assert byid['new-late-a']['file']=='videos/new-late-a.mp4' and byid['new-late-a']['title']=='new-late-a'
+  assert client.get('/?profile=smart-test',headers=auth).status_code==200
+ print('PASS: Smart reschedule authorization, profile isolation, read-only preview, signed stale/replay checks, no publishing, future preservation, duplicates paused, safe atomic application.')
  print('PASS: legacy migration/token decryption, real PostgreSQL, authorization/CSRF, Facebook submit + verify, independent scheduler, reschedule, unique dual-platform titles + duplicate rejection, auth blocking, notifications and dashboard.')
 finally:
  with psycopg.connect(url,autocommit=True) as c: c.execute('DROP SCHEMA '+schema+' CASCADE')

@@ -2,6 +2,7 @@ import os, uuid
 import requests
 from engine import PublishError, meta_result, reel_status, validate_upload_url, disk_guard, allocate_slots
 from smart import TitleHistory
+from smart_reschedule import plan_overdue, fingerprint
 from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request as GoogleRequest
 from googleapiclient.errors import HttpError
@@ -660,6 +661,46 @@ def notifications_read():
  profile=profile_id()
  with db() as c: c.execute('UPDATE thunder_notifications SET seen=TRUE WHERE profile_id=%s',(profile,))
  return {'ok':True}
+
+@app.post('/smart/reschedule/preview')
+def smart_reschedule_preview():
+ profile=profile_id()
+ legacy=request.form.get('legacy_checked')=='yes'
+ with db() as c:
+  rows=c.execute('SELECT * FROM thunder_jobs WHERE profile_id=%s ORDER BY scheduled,id',(profile,)).fetchall()
+ plan=plan_overdue(rows,datetime.now(timezone.utc),legacy)
+ # Signed, user-session-bound preview; no upload or mutation in this endpoint.
+ from itsdangerous import URLSafeTimedSerializer
+ token=URLSafeTimedSerializer(app.secret_key,salt='smart-reschedule-v151').dumps({'profile':profile,'digest':fingerprint(plan),'csrf':session['csrf'],'legacy':legacy})
+ return {'plan':plan,'token':token}
+
+@app.post('/smart/reschedule/apply')
+def smart_reschedule_apply():
+ profile=profile_id()
+ if request.form.get('confirm')!='yes': abort(400,'Confirm the preview before applying')
+ from itsdangerous import URLSafeTimedSerializer, BadData
+ try:
+  approved=URLSafeTimedSerializer(app.secret_key,salt='smart-reschedule-v151').loads(request.form.get('token',''),max_age=900)
+ except BadData: abort(409,'Preview expired or invalid. Generate a new preview.')
+ if approved.get('profile')!=profile or approved.get('csrf')!=session['csrf']: abort(409,'Profile or session changed. Generate a new preview.')
+ with db() as c:
+  # EXCLUSIVE table lock serializes with claims, edits, cleanup, uploads and
+  # other reschedules. Recompute only after obtaining it.
+  c.execute("SET LOCAL lock_timeout = '8s'")
+  try: c.execute('LOCK TABLE thunder_jobs IN EXCLUSIVE MODE')
+  except psycopg.errors.LockNotAvailable: abort(409,'Queue is busy. Generate a new preview in a moment.')
+  rows=c.execute('SELECT * FROM thunder_jobs WHERE profile_id=%s ORDER BY scheduled,id',(profile,)).fetchall()
+  plan=plan_overdue(rows,datetime.now(timezone.utc),approved.get('legacy',False))
+  if not secrets.compare_digest(fingerprint(plan),approved.get('digest','')): abort(409,'Queue or available times changed. Generate a new preview before applying.')
+  for e in plan['holds']:
+   c.execute("UPDATE thunder_jobs SET status='Needs review',auto_enabled=FALSE,error=%s WHERE id=%s AND profile_id=%s",('Smart reschedule paused: '+e['reason'],e['id'],profile))
+  for e in plan['moves']:
+   if e['facebook_id']: notice(c,profile,'info','Verified failed Facebook Reel '+e['facebook_id']+' rescheduled')
+   c.execute("""UPDATE thunder_jobs SET scheduled=%s,status='Pending',auto_enabled=TRUE,error=NULL,started_at=NULL,checked_at=NULL,facebook_id=NULL,publish_stage=NULL WHERE id=%s AND profile_id=%s""",(e['scheduled'],e['id'],profile))
+  if plan['moves'] or plan['holds']:
+   notice(c,profile,'info',f"Smart reschedule: {len(plan['moves'])} jobs moved, {len(plan['holds'])} paused for review")
+ flash(f"Smart reschedule: {len(plan['moves'])} videos moved; {len(plan['holds'])} paused for review.")
+ return {'ok':True,'moved':len(plan['moves']),'held':len(plan['holds']),'skipped':len(plan['skipped']),'url':'/?profile='+profile+'#schedule'}
 
 @app.post('/reschedule')
 def reschedule():

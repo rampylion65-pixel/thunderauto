@@ -1,10 +1,53 @@
-THUNDERAUTO V15 — Deployment and Recovery Guide
+THUNDERAUTO V15.1 — Deployment and Recovery Guide
 ===============================================
 IMPORTANT: This is an upgrade of the uploaded V14 application, not a new
 database. Back up your PostgreSQL database and old GitHub code before deploying.
 Do NOT delete your old Render service or disconnect existing social accounts
 until you have verified the upgraded service. No real social posts were made
 during testing. The following steps are for your own authorized channels/Pages.
+
+NEW IN V15.1 — SMART BULK RESCHEDULE (OVERDUE)
+-----------------------------------------------
+1) Open ThunderAuto -> Smart reschedule (sidebar, Video queue or Schedule).
+2) Select the active profile. The scope is overdue automatic pending jobs and
+   eligible overdue failed jobs. Future schedules and published/submitted/
+   uploading jobs are preserved. Manual-only pending jobs are not auto-enabled.
+3) Click Preview smart schedule. This is read-only. No video is published,
+   uploaded, deleted or rescheduled during preview.
+4) Review old/new IST times. Each platform gets at most two scheduled slots per
+   day (06:30 and 17:30 IST). Existing future jobs have priority regardless of
+   time. Existing jobs and known starts today count toward capacity; already
+   overbooked days are not made worse. Unused posting windows fill from today,
+   provided at least five minutes remain, otherwise from the next available day.
+   If one platform has a backlog, the other platform's schedule stays independent.
+   This is a planning cap, not a guarantee of actual daily posting times:
+   GitHub Actions may be delayed, and manual Publish now can bypass the schedule.
+5) Unsafe overdue auto jobs (e.g. same source already queued on the same platform,
+   missing R2 source marker, missing YouTube audience, remote ID/uncertain stage)
+   are shown as 'Will be paused for review'; applying sets Needs review and
+   disables automatic publishing for those entries. In-flight jobs are untouched.
+   Old failed jobs without a recorded upload stage stay skipped unless you
+   explicitly check that EVERY such old video was never published and enable
+   the legacy checkbox before preview. Ambiguous stages must be resolved using
+   Recover failed and destination status inspection. Some verified-failed
+   Facebook jobs can be rescheduled; their original IDs are recorded in notices.
+   Exact source-key checks are scoped to the active profile and platform;
+   different reuploads/content hashes or removed history cannot be detected.
+6) Review, tick the approval box, then Apply smart reschedule. Existing IDs,
+   titles, descriptions, original R2 references and account tokens are retained.
+   Application uses an atomic database transaction and signed preview token
+   (valid 15 minutes). If another scheduler/queue operation changes the plan,
+   regenerate the preview. Reapplying an already-used plan is rejected if it
+   changed the queue. No actual publish is triggered by Apply.
+   No external API is called; actual object availability is checked when the
+   existing publishing engine runs. A missing R2 object still needs reupload.
+7) Confirm the new times in Schedule. The existing GitHub Actions scheduler
+   runs the jobs as usual; no environment variable or OAuth changes required.
+   Run the feature separately for each profile. If you want to prevent any
+   backlog jobs being published while you review, temporarily disable the
+   existing GitHub workflow, apply the plan, and re-enable it afterwards.
+   A scheduler already in progress may still finish; do not use Publish now
+   or Process next due job while preparing the reschedule.
 
 1. UPDATE EXISTING GITHUB REPOSITORY
 ----------------------------------
@@ -152,6 +195,9 @@ Locally verified: Python compilation, JavaScript syntax, Flask template renderin
 real PostgreSQL legacy-table migration and old-key decryption, Facebook submit and
 verify status, scheduler platform separation, authorization and CSRF, reschedule,
 duplicate title rejection, account-health blocking, YouTube token-refresh persistence and notifications.
+V15.1: additionally verified two-per-platform planning, existing future slots,
+read-only preview, profile isolation, duplicate holds, signed preview, stale/replay
+rejection, atomic application, and responsive browser controls using test data.
 The live Render, Cloudflare, Google and Meta accounts were not accessed. Staging
 and the single-video acceptance test above are necessary before relying on it.
 The exact old scheduler failure was not proven by the earlier logs; check Github

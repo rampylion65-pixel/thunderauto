@@ -4,3 +4,13 @@
 @media(max-width:1000px){.layout{grid-template-columns:190px minmax(0,1fr)}aside{padding:18px 10px}.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.grid2{grid-template-columns:1fr}}
 @media(max-width:720px){.layout{display:block}aside{position:relative;height:auto;display:grid;grid-template-columns:1fr auto;gap:12px;padding:14px}.brand{font-size:18px}.workspace{padding:4px;max-width:160px}.workspace label,.sidebar-bottom{display:none}.nav{grid-column:1/-1;display:flex;overflow:auto;gap:5px}.nav a{white-space:nowrap;padding:9px 10px;font-size:12px}.nav .ico{display:none}main{padding:18px 12px}.topbar{margin-bottom:20px}.topbar h1{font-size:23px}.top-actions .linkbutton{display:none}.hero{padding:20px;align-items:flex-start;flex-direction:column}.hero h2{font-size:23px}.stat,section,.panel{padding:15px}.formgrid,.fields,.accounts{grid-template-columns:1fr}.failedrow{grid-template-columns:auto 1fr}.failedrow .label{grid-column:2}.toolbar button{width:100%}}
 @media(prefers-reduced-motion:reduce){*,*:before,*:after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
+
+/* The proposed new time remains readable without horizontal scrolling on phones. */
+@media(max-width:720px){
+ .bulk-preview-table,.bulk-preview-table tbody{display:block;width:100%}
+ .bulk-preview-table thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+ .bulk-preview-table tr{display:block;border-bottom:1px solid var(--line);padding:9px 0}
+ .bulk-preview-table td,.bulk-preview-table td:first-child{display:block;min-width:0!important;border:0;padding:6px 0;white-space:normal}
+ .bulk-preview-table td[data-label]::before{content:attr(data-label);display:block;color:var(--muted);font-size:11px;font-weight:650;margin-bottom:2px}
+ .bulk-preview-table td[data-label="New schedule (IST)"]{color:var(--accent);font-weight:700}
+}
