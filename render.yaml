@@ -4,7 +4,4 @@ services:
     runtime: python
     plan: free
     buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn app:app
-    envVars:
-      - key: ADMIN_PASSWORD
-        generateValue: true
+    startCommand: gunicorn --timeout 420 --threads 3 app:app

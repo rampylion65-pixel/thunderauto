@@ -1,5 +1,5 @@
 import csv,io,json,re
-from smart import norm,metadata
+from smart import norm,metadata,TitleHistory
 
 def parse_content(raw,fmt):
  if fmt=='json': rows=json.loads(raw)
@@ -15,16 +15,16 @@ def parse_content(raw,fmt):
   out[norm(t)]=(t,d,h,k)
  return out
 
-def choose(topic,names,used,extra,rows,hashtags,keywords,mode):
- seen=set(used); out=[]
+def choose(topic,names,used,extra,rows,hashtags,keywords,mode,language="English"):
+ seen=TitleHistory(used); out=[]
  if mode!='internal':
   for r in rows:
-   if norm(r['title']) in seen: continue
-   seen.add(norm(r['title'])); out.append({'title':r['title'],'description':r['description'] or r['title']+'. A reflection on '+topic+'.','hashtags':r['hashtags'] or hashtags,'keywords':r['keywords'] or keywords})
+   if seen.contains(r['title']): continue
+   seen.add(r['title']); out.append({'title':r['title'],'description':r['description'] or r['title']+'. A reflection on '+topic+'.','hashtags':r['hashtags'] or hashtags,'keywords':r['keywords'] or keywords})
    if len(out)==len(names): break
  if len(out)<len(names):
   if mode=='library': raise ValueError('Not enough unused library titles. Import more or select Hybrid.')
-  for r in metadata(topic,names[len(out):],used=seen,extra=extra):
+  for r in metadata(topic,names[len(out):],used=seen.keys,extra=extra,language=language):
    r['hashtags']=hashtags; r['keywords']=keywords; out.append(r)
  for r in out:
   if r['hashtags']: r['description']+='\n\n'+r['hashtags']

@@ -1,8 +1,7 @@
-
 name: Thunder scheduler
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    - cron: '2-59/5 * * * *'
   workflow_dispatch:
 permissions: {}
 concurrency:
@@ -11,11 +10,17 @@ concurrency:
 jobs:
   tick:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 9
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        platform: [Facebook, YouTube, Verify]
     steps:
-      - name: Process one due video
+      - name: Process platform
         env:
           TOKEN: ${{ secrets.SCHEDULER_TOKEN }}
+          PLATFORM: ${{ matrix.platform }}
         run: |
           test -n "$TOKEN"
-          curl --fail --silent --show-error --max-time 420 -X POST -H "Authorization: Bearer $TOKEN" https://happyworkers.autos/scheduler/run
+          curl --fail-with-body --silent --show-error --max-time 420 -X POST -H "Authorization: Bearer $TOKEN" "https://happyworkers.autos/scheduler/run?platform=$PLATFORM"

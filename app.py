@@ -1,5 +1,12 @@
 import os, uuid
 import requests
+from engine import PublishError, meta_result, reel_status, validate_upload_url, disk_guard, allocate_slots
+from smart import TitleHistory
+from google.auth.exceptions import RefreshError
+from google.auth.transport.requests import Request as GoogleRequest
+from googleapiclient.errors import HttpError
+from cryptography.fernet import InvalidToken
+import shutil, re
 from smart import schedule, metadata, IST, norm
 from library import parse_content, choose
 from urllib.parse import urlencode, urlparse
@@ -10,7 +17,7 @@ import psycopg
 from psycopg.rows import dict_row
 from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
-from flask import Flask, request, redirect, render_template, abort, session
+from flask import Flask, request, redirect, render_template, abort, session, flash
 from werkzeug.utils import secure_filename
 from functools import wraps
 import secrets
@@ -21,11 +28,22 @@ from google_auth_oauthlib.flow import Flow
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
+# Keep the exact legacy secret derivation for existing encrypted credentials.
 app.secret_key=os.environ.get('APP_SECRET_KEY') or hashlib.sha256((os.environ.get('ADMIN_PASSWORD','')+os.environ.get('YOUTUBE_CLIENT_SECRET','')).encode()).hexdigest()
 app.config.update(SESSION_COOKIE_SECURE=True, SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax')
 
 app.config['MAX_CONTENT_LENGTH']=100*1024*1024
 ROOT=os.getenv('DATA_DIR','data'); os.makedirs(ROOT,exist_ok=True)
+def sweep_stale_temp():
+ # Only remove our own named work directories, after a full day.
+ import time
+ root=tempfile.gettempdir()
+ try:
+  for entry in os.scandir(root):
+   if entry.name.startswith('thunder-') and entry.is_dir(follow_symlinks=False) and time.time()-entry.stat(follow_symlinks=False).st_mtime>86400:
+    shutil.rmtree(entry.path,ignore_errors=True)
+ except OSError: app.logger.warning('Unable to inspect temporary disk')
+sweep_stale_temp()
 def storage():
  return boto3.client('s3', endpoint_url=os.environ['R2_ENDPOINT_URL'], aws_access_key_id=os.environ['R2_ACCESS_KEY_ID'], aws_secret_access_key=os.environ['R2_SECRET_ACCESS_KEY'], region_name='auto', config=Config(signature_version='s3v4', connect_timeout=10, read_timeout=30))
 def bucket(): return os.environ['R2_BUCKET_NAME']
@@ -74,6 +92,58 @@ with db() as c:
  for name,tags,keys in [('Lord Buddha','#LordBuddha #Buddhism #Mindfulness #Shorts','Buddha, mindfulness, wisdom, compassion'),('Lord Hanuman','#LordHanuman #HanumanJi #Bajrangbali #Shorts','Hanuman Ji, devotion, Ram Bhakti, courage')]:
   c.execute('INSERT INTO thunder_topics VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING',(norm(name),name,tags,keys))
 
+# Additive migrations only. Do not reset the external database.
+with db() as c:
+ c.execute("ALTER TABLE thunder_jobs ADD COLUMN IF NOT EXISTS checked_at TIMESTAMPTZ")
+ c.execute("ALTER TABLE thunder_jobs ADD COLUMN IF NOT EXISTS publish_stage TEXT")
+ c.execute("CREATE TABLE IF NOT EXISTS thunder_health(platform TEXT PRIMARY KEY,last_run TIMESTAMPTZ,result TEXT)")
+ c.execute("CREATE TABLE IF NOT EXISTS thunder_account_health(profile_id TEXT,platform TEXT,reason TEXT NOT NULL,PRIMARY KEY(profile_id,platform))")
+ c.execute("CREATE TABLE IF NOT EXISTS thunder_notifications(id BIGSERIAL PRIMARY KEY,profile_id TEXT NOT NULL,kind TEXT NOT NULL,message TEXT NOT NULL,created TIMESTAMPTZ DEFAULT now(),seen BOOLEAN DEFAULT FALSE)")
+ c.execute("CREATE INDEX IF NOT EXISTS thunder_due_v15 ON thunder_jobs(platform,status,scheduled)")
+ c.execute("CREATE INDEX IF NOT EXISTS thunder_notice_v15 ON thunder_notifications(profile_id,id DESC)")
+ c.execute('LOCK TABLE thunder_title_memory IN EXCLUSIVE MODE')
+ for row in c.execute('SELECT DISTINCT title FROM thunder_jobs').fetchall():
+  if row['title'] and norm(row['title']): c.execute('INSERT INTO thunder_title_memory VALUES(%s) ON CONFLICT DO NOTHING',(norm(row['title']),))
+
+def notice(c,profile,kind,message):
+ c.execute('INSERT INTO thunder_notifications(profile_id,kind,message) VALUES(%s,%s,%s)',(profile,kind,message[:600]))
+
+def telegram(message):
+ # Optional, non-blocking in outcome. Never log credentials or raw HTTP exceptions.
+ token=os.getenv('TELEGRAM_BOT_TOKEN'); chat=os.getenv('TELEGRAM_CHAT_ID')
+ if not token or not chat: return
+ try:
+  response=requests.post('https://api.telegram.org/bot'+token+'/sendMessage',json={'chat_id':chat,'text':message[:1000]},timeout=5)
+  if not response.ok: app.logger.warning('Telegram notification failed (HTTP %s)',response.status_code)
+ except Exception: app.logger.warning('Telegram notification delivery failed')
+
+def record_health(platform,result):
+ with db() as c: c.execute('INSERT INTO thunder_health VALUES(%s,now(),%s) ON CONFLICT(platform) DO UPDATE SET last_run=now(),result=EXCLUDED.result',(platform,result))
+
+def finish_job(r,status,message=None,remote_id=None,remote_column=None,block=False):
+ with db() as c:
+  if remote_column not in (None,'youtube_id','facebook_id'): raise ValueError('Invalid remote column')
+  if remote_column:
+   c.execute(f'UPDATE thunder_jobs SET status=%s,error=%s,{remote_column}=%s WHERE id=%s',(status,message,remote_id,r['id']))
+  else: c.execute('UPDATE thunder_jobs SET status=%s,error=%s WHERE id=%s',(status,message,r['id']))
+  kind='success' if status in ('Published','Uploaded public') else 'error' if status=='Needs review' else 'info'
+  msg=f"{r['platform']}: {status} — {r['title']}"+(' — '+message if message else '')
+  notice(c,r['profile_id'],kind,msg)
+  if block: c.execute('INSERT INTO thunder_account_health VALUES(%s,%s,%s) ON CONFLICT(profile_id,platform) DO UPDATE SET reason=EXCLUDED.reason',(r['profile_id'],r['platform'],message or 'Reconnect required'))
+ if status in ('Published','Uploaded public','Uploaded private','Needs review'): telegram(msg)
+
+def safe_error(e):
+ if isinstance(e,PublishError): return str(e),e.auth
+ if isinstance(e,RefreshError): return ('YouTube token refresh temporarily failed; retry later',False) if getattr(e,'retryable',False) else ('YouTube authorization invalid; reconnect the channel',True)
+ if isinstance(e,InvalidToken): return 'Stored credential cannot be decrypted; restore the original APP_SECRET_KEY',True
+ if isinstance(e,HttpError): return 'YouTube API HTTP '+str(e.resp.status)+'; check channel permissions, quota and video',False
+ if isinstance(e,ClientError): return 'R2 storage request failed; check object and storage permissions',False
+ return type(e).__name__+'; check application settings and video',False
+
+def temp_video(r, directory):
+ client=storage(); size=client.head_object(Bucket=bucket(),Key=r['file'])['ContentLength']; disk_guard(directory,size)
+ path=os.path.join(directory,'video.mp4'); client.download_file(bucket(),r['file'],path); return path
+
 @app.get('/topics')
 def topics_list():
  profile_id()
@@ -110,8 +180,7 @@ def graph(path, method='GET', token=None, **kwargs):
  version=os.getenv('META_GRAPH_VERSION','v24.0')
  headers={'Authorization':'Bearer '+token} if token else {}
  response=requests.request(method,'https://graph.facebook.com/'+version+'/'+path,headers=headers,timeout=30,**kwargs)
- if not response.ok: raise RuntimeError('Meta API HTTP '+str(response.status_code))
- return response.json()
+ return meta_result(response)
 
 @app.get('/oauth/facebook')
 def facebook_connect():
@@ -151,7 +220,24 @@ def facebook_select():
   page=next((x for x in pages if x['id']==request.form.get('page_id')),None)
   if not page or not page.get('access_token'): abort(400,'Invalid Page')
   c.execute('INSERT INTO thunder_facebook VALUES(%s,%s,%s,%s) ON CONFLICT(profile_id) DO UPDATE SET page_id=EXCLUDED.page_id,page_name=EXCLUDED.page_name,token=EXCLUDED.token',(ident,page['id'],page['name'],cipher().encrypt(page['access_token'].encode()).decode()))
+  c.execute("DELETE FROM thunder_account_health WHERE profile_id=%s AND platform='Facebook'",(ident,))
  return back(ident,'accounts')
+
+@app.post('/facebook/test')
+def facebook_test():
+ profile=profile_id()
+ with db() as c: row=c.execute('SELECT * FROM thunder_facebook WHERE profile_id=%s',(profile,)).fetchone()
+ if not row: abort(400,'Facebook not connected')
+ try:
+  page=graph('me',token=cipher().decrypt(row['token'].encode()).decode(),params={'fields':'id,name'})
+  if str(page.get('id'))!=row['page_id']: raise PublishError('Page identity mismatch; reconnect',True)
+  with db() as c: c.execute("DELETE FROM thunder_account_health WHERE profile_id=%s AND platform='Facebook'",(profile,))
+  flash('Facebook Page token is valid. Posting permissions are tested during publishing.')
+ except Exception as e:
+  msg,block=safe_error(e); flash(msg)
+  if block:
+   with db() as c: c.execute("INSERT INTO thunder_account_health VALUES(%s,'Facebook',%s) ON CONFLICT(profile_id,platform) DO UPDATE SET reason=EXCLUDED.reason",(profile,msg))
+ return back(profile,'accounts')
 
 @app.post('/facebook/disconnect')
 def facebook_disconnect():
@@ -159,46 +245,95 @@ def facebook_disconnect():
  with db() as c: c.execute('DELETE FROM thunder_facebook WHERE profile_id=%s',(ident,))
  return back(ident,'accounts')
 
-def process_facebook():
+def process_facebook(ident=None,profile=None):
  with db() as c:
-  r=c.execute("SELECT * FROM thunder_jobs WHERE platform='Facebook' AND auto_enabled AND status='Pending' AND facebook_id IS NULL AND scheduled<=%s AND EXISTS(SELECT 1 FROM thunder_facebook f WHERE f.profile_id=thunder_jobs.profile_id) ORDER BY scheduled LIMIT 1 FOR UPDATE SKIP LOCKED",(datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M'),)).fetchone()
+  sql="""SELECT * FROM thunder_jobs j WHERE platform='Facebook' AND status IN ('Pending','Due - API not connected') AND facebook_id IS NULL AND NOT file_cleaned AND EXISTS(SELECT 1 FROM thunder_facebook f WHERE f.profile_id=j.profile_id) AND NOT EXISTS(SELECT 1 FROM thunder_account_health h WHERE h.profile_id=j.profile_id AND h.platform='Facebook')"""
+  args=[]
+  if ident:
+   sql+=' AND id=%s AND profile_id=%s'; args.extend([ident,profile])
+  else:
+   sql+=" AND status='Pending' AND auto_enabled AND scheduled<=%s"; args.append(datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M'))
+   if profile: sql+=' AND profile_id=%s'; args.append(profile)
+  r=c.execute(sql+' ORDER BY scheduled,id LIMIT 1 FOR UPDATE SKIP LOCKED',args).fetchone()
   if not r: return 'no_job'
   t=c.execute('SELECT * FROM thunder_facebook WHERE profile_id=%s',(r['profile_id'],)).fetchone()
   if not t: return 'not_connected'
-  c.execute("UPDATE thunder_jobs SET status='Uploading',attempts=attempts+1,started_at=now() WHERE id=%s",(r['id'],))
+  c.execute("UPDATE thunder_jobs SET status='Uploading',attempts=attempts+1,started_at=now(),publish_stage='preflight' WHERE id=%s",(r['id'],))
  try:
   token=cipher().decrypt(t['token'].encode()).decode()
-  path=t['page_id']+'/video_reels'
+  if not (r['file'] or '').startswith('videos/'): raise PublishError('Legacy local file unavailable; reupload video')
+  client=storage()
+  size=client.head_object(Bucket=bucket(),Key=r['file'])['ContentLength']
+  if not size: raise PublishError('Video file is empty')
+  # Page-token identity check prevents posting to a different connected Page.
+  page=graph('me',token=token,params={'fields':'id'})
+  if str(page.get('id'))!=str(t['page_id']): raise PublishError('Page token does not match the selected Page; reconnect',True)
+  path='me/video_reels'
+  with db() as c: c.execute("UPDATE thunder_jobs SET publish_stage='starting' WHERE id=%s",(r['id'],))
   start=graph(path,'POST',token,data={'upload_phase':'start'})
-  vid=start['video_id']; url=start['upload_url']; parsed=urlparse(url)
-  if parsed.scheme!='https' or parsed.hostname!='rupload.facebook.com' or parsed.username or parsed.password: raise RuntimeError('Unexpected upload host')
-  with tempfile.TemporaryDirectory() as tmp:
-   local=os.path.join(tmp,'video.mp4'); storage().download_file(bucket(),r['file'],local)
-   with open(local,'rb') as f:
-    response=requests.post(url,headers={'Authorization':'OAuth '+token,'offset':'0','file_size':str(os.path.getsize(local))},data=f,timeout=120,allow_redirects=False)
-    if not response.ok or not response.json().get('success'): raise RuntimeError('Reel transfer failed')
+  vid=str(start['video_id'])
+  # Persist remote ID BEFORE transfer/finish. An interrupted request cannot silently duplicate a Reel.
+  with db() as c: c.execute("UPDATE thunder_jobs SET facebook_id=%s,publish_stage='transfer' WHERE id=%s",(vid,r['id']))
+  url=validate_upload_url(start['upload_url'])
+  if os.getenv('META_UPLOAD_MODE','hosted')=='hosted':
+   signed=client.generate_presigned_url('get_object',Params={'Bucket':bucket(),'Key':r['file']},ExpiresIn=3600)
+   response=requests.post(url,headers={'Authorization':'OAuth '+token,'file_url':signed},timeout=120,allow_redirects=False)
+  else:
+   with tempfile.TemporaryDirectory(prefix='thunder-') as tmp:
+    local=temp_video(r,tmp)
+    with open(local,'rb') as f:
+     response=requests.post(url,headers={'Authorization':'OAuth '+token,'offset':'0','file_size':str(os.path.getsize(local)),'Content-Type':'application/octet-stream'},data=f,timeout=120,allow_redirects=False)
+  if not meta_result(response).get('success'): raise PublishError('Reel transfer was not accepted')
+  with db() as c: c.execute("UPDATE thunder_jobs SET publish_stage='finishing' WHERE id=%s",(r['id'],))
   result=graph(path,'POST',token,data={'upload_phase':'finish','video_id':vid,'video_state':'PUBLISHED','description':(r['title']+'\n'+(r['description'] or ''))[:5000]})
-  if not result.get('success'): raise RuntimeError('Reel finish failed')
-  with db() as c: c.execute("UPDATE thunder_jobs SET status='Submitted to Facebook',facebook_id=%s,error=NULL WHERE id=%s",(vid,r['id']))
+  if not result.get('success'): raise PublishError('Meta did not accept the Reel publish request')
+  finish_job(r,'Submitted to Facebook',remote_id=vid,remote_column='facebook_id')
   return 'facebook_submitted'
  except Exception as e:
-  app.logger.warning('Facebook publishing failed: %s',type(e).__name__)
-  with db() as c: c.execute("UPDATE thunder_jobs SET status='Needs review',error='Facebook upload failed; check Page before retry' WHERE id=%s",(r['id'],))
+  message,block=safe_error(e)
+  app.logger.warning('Facebook job %s: %s',r['id'],message)
+  finish_job(r,'Needs review',message,block=block)
   return 'needs_review'
+
+def verify_facebook(ident=None,profile=None):
+ with db() as c:
+  sql="""SELECT j.*, f.token FROM thunder_jobs j JOIN thunder_facebook f ON f.profile_id=j.profile_id WHERE j.facebook_id IS NOT NULL AND j.status IN ('Submitted to Facebook','Needs review')"""
+  args=[]
+  if ident: sql+=' AND j.id=%s'; args.append(ident)
+  if profile: sql+=' AND j.profile_id=%s'; args.append(profile)
+  if not ident: sql+=" AND (checked_at IS NULL OR checked_at < now()-interval '10 minutes') AND j.status='Submitted to Facebook'"
+  rows=c.execute(sql+' ORDER BY checked_at NULLS FIRST,scheduled LIMIT 3',args).fetchall()
+ for r in rows:
+  try:
+   status=graph(r['facebook_id'],token=cipher().decrypt(r['token'].encode()).decode(),params={'fields':'status'})['status']
+   state=reel_status(status)
+   with db() as c:
+    current=c.execute('SELECT status,facebook_id FROM thunder_jobs WHERE id=%s FOR UPDATE',(r['id'],)).fetchone()
+    if not current or current['facebook_id']!=r['facebook_id'] or current['status'] not in ('Submitted to Facebook','Needs review'): continue
+    c.execute('UPDATE thunder_jobs SET checked_at=now() WHERE id=%s',(r['id'],))
+    if state in ('published','failed'):
+     new='Published' if state=='published' else 'Needs review'
+     msg=None if state=='published' else 'Meta reports failed Reel; check Page before rescheduling'
+     c.execute('UPDATE thunder_jobs SET status=%s,error=%s,publish_stage=%s WHERE id=%s',(new,msg,'verified_'+state,r['id']))
+     if current['status']!=new or state=='published': notice(c,r['profile_id'],'success' if state=='published' else 'error',f"Facebook: {new} — {r['title']}")
+   if state=='published': telegram('Facebook published: '+r['title'])
+  except Exception as e:
+   message,block=safe_error(e)
+   with db() as c:
+    c.execute('UPDATE thunder_jobs SET checked_at=now(),error=%s WHERE id=%s AND facebook_id=%s AND status IN (%s,%s)',(message,r['id'],r['facebook_id'],'Submitted to Facebook','Needs review'))
+    if block: c.execute('INSERT INTO thunder_account_health VALUES(%s,%s,%s) ON CONFLICT(profile_id,platform) DO UPDATE SET reason=EXCLUDED.reason',(r['profile_id'],'Facebook',message))
+   app.logger.warning('Facebook status %s: %s',r['id'],message)
+ return len(rows)
 
 @app.post('/facebook/status/<ident>')
 def facebook_status(ident):
- profile=profile_id()
- with db() as c:
-  r=c.execute("SELECT facebook_id FROM thunder_jobs WHERE id=%s AND profile_id=%s AND status='Submitted to Facebook'",(ident,profile)).fetchone()
-  t=c.execute('SELECT token FROM thunder_facebook WHERE profile_id=%s',(profile,)).fetchone()
- if not r or not t: abort(400)
- try: status=graph(r['facebook_id'],token=cipher().decrypt(t['token'].encode()).decode(),params={'fields':'status'})['status']
- except Exception: abort(502,'Unable to check Facebook status')
- phase=status.get('publishing_phase',{}).get('status')
- if phase=='complete' and status.get('video_status')=='ready':
-  with db() as c: c.execute("UPDATE thunder_jobs SET status='Published' WHERE id=%s AND status='Submitted to Facebook'",(ident,))
+ profile=profile_id(); n=verify_facebook(ident,profile)
+ flash('Facebook status checked.' if n else 'No Facebook submission to check.')
  return back(profile)
+
+@app.post('/facebook/publish/<ident>')
+def facebook_publish(ident):
+ profile=profile_id(); result=process_facebook(ident,profile); flash('Facebook: '+result.replace('_',' ')); return back(profile)
 
 @app.get('/privacy')
 @app.get('/terms')
@@ -239,49 +374,77 @@ def youtube_callback():
  ident=session.pop('oauth_profile','default')
  with db() as c:
   c.execute('INSERT INTO thunder_connections VALUES(%s,%s) ON CONFLICT(profile_id) DO UPDATE SET token=EXCLUDED.token',(ident,token))
+  c.execute("DELETE FROM thunder_account_health WHERE profile_id=%s AND platform='YouTube'",(ident,))
  return back(ident,'accounts')
-def process_job(ident=None, manual=False, kids=None, description=''):
+def process_job(ident=None, manual=False, kids=None, description='',profile=None):
  with db() as c:
   if manual:
-   r=c.execute("SELECT * FROM thunder_jobs WHERE id=%s AND platform='YouTube' AND status IN ('Pending','Due - API not connected') AND youtube_id IS NULL FOR UPDATE SKIP LOCKED",(ident,)).fetchone()
+   r=c.execute("SELECT * FROM thunder_jobs WHERE id=%s AND platform='YouTube' AND status IN ('Pending','Due - API not connected') AND youtube_id IS NULL AND NOT file_cleaned AND profile_id=%s AND NOT EXISTS(SELECT 1 FROM thunder_account_health h WHERE h.profile_id=thunder_jobs.profile_id AND h.platform='YouTube') FOR UPDATE SKIP LOCKED",(ident,profile)).fetchone()
   else:
-   r=c.execute("SELECT * FROM thunder_jobs WHERE platform='YouTube' AND EXISTS (SELECT 1 FROM thunder_connections t WHERE t.profile_id=thunder_jobs.profile_id) AND auto_enabled AND kids IS NOT NULL AND status='Pending' AND youtube_id IS NULL AND scheduled<=%s ORDER BY scheduled LIMIT 1 FOR UPDATE SKIP LOCKED",(datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M'),)).fetchone()
+   r=c.execute("SELECT * FROM thunder_jobs WHERE platform='YouTube' AND EXISTS (SELECT 1 FROM thunder_connections t WHERE t.profile_id=thunder_jobs.profile_id) AND NOT EXISTS(SELECT 1 FROM thunder_account_health h WHERE h.profile_id=thunder_jobs.profile_id AND h.platform='YouTube') AND auto_enabled AND kids IS NOT NULL AND status='Pending' AND NOT file_cleaned AND youtube_id IS NULL AND scheduled<=%s AND (%s::text IS NULL OR profile_id=%s) ORDER BY scheduled LIMIT 1 FOR UPDATE SKIP LOCKED",(datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M'),profile,profile)).fetchone()
   if not r: return 'no_job'
   t=c.execute('SELECT token FROM thunder_connections WHERE profile_id=%s',(r['profile_id'],)).fetchone()
   if not t: return 'not_connected'
   ident=r['id']
-  if not r['file'].startswith('videos/'): return 'old_file'
-  c.execute("UPDATE thunder_jobs SET status='Uploading',attempts=attempts+1,started_at=now() WHERE id=%s",(ident,))
+  if not (r['file'] or '').startswith('videos/'):
+   c.execute("UPDATE thunder_jobs SET status='Needs review',error='Legacy local file unavailable; reupload video' WHERE id=%s",(r['id'],)); return 'needs_review'
+  c.execute("UPDATE thunder_jobs SET status='Uploading',attempts=attempts+1,started_at=now(),publish_stage='preflight' WHERE id=%s",(ident,))
  submitted=False
  try:
   creds=Credentials.from_authorized_user_info(json.loads(cipher().decrypt(t['token'].encode())))
-  with tempfile.TemporaryDirectory() as tmp:
-   path=os.path.join(tmp,'video.mp4'); storage().download_file(bucket(),r['file'],path)
+  if not creds.valid: creds.refresh(GoogleRequest())
+  # Preserve refreshed token; avoid overwriting a concurrently reconnected account.
+  with db() as c: c.execute('UPDATE thunder_connections SET token=%s WHERE profile_id=%s AND token=%s',(cipher().encrypt(creds.to_json().encode()).decode(),r['profile_id'],t['token']))
+  with tempfile.TemporaryDirectory(prefix='thunder-') as tmp:
+   path=temp_video(r,tmp)
    status={'privacyStatus':'public','selfDeclaredMadeForKids':kids if manual else r['kids']}
    api=build('youtube','v3',credentials=creds,cache_discovery=False)
    req=api.videos().insert(part='snippet,status',body={'snippet':{'title':r['title'][:100],'description':(description if manual else r['description'] or '')[:5000],'categoryId':'22'},'status':status},media_body=MediaFileUpload(path,mimetype='video/mp4',resumable=True))
+   with db() as c: c.execute("UPDATE thunder_jobs SET publish_stage='submitting' WHERE id=%s",(ident,))
    submitted=True
    result=req.execute()
-  with db() as c: c.execute("UPDATE thunder_jobs SET status='Uploaded public',youtube_id=%s,error=NULL WHERE id=%s",(result['id'],ident))
-  return 'uploaded_public'
+  public=result.get('status',{}).get('privacyStatus')=='public'
+  finish_job(r,'Uploaded public' if public else 'Uploaded private',None if public else 'YouTube did not report public visibility; check YouTube Studio',remote_id=result['id'],remote_column='youtube_id')
+  return 'uploaded_public' if public else 'uploaded_private'
  except Exception as e:
-  app.logger.warning('YouTube upload failed: %s',type(e).__name__)
-  retry=not submitted and not manual and r['attempts']<2
-  with db() as c: c.execute("UPDATE thunder_jobs SET status=%s,error=%s WHERE id=%s",('Pending' if retry else 'Needs review',type(e).__name__,ident))
-  return 'retry_later' if retry else 'needs_review'
+  message,block=safe_error(e)
+  app.logger.warning('YouTube job %s: %s',ident,message)
+  finish_job(r,'Needs review',message,block=block)
+  return 'needs_review'
 @app.post('/youtube/publish/<ident>')
 def youtube_publish(ident):
  if request.form.get('kids') not in ('yes','no'): abort(400,'Choose audience')
- result=process_job(ident,True,request.form['kids']=='yes',request.form.get('description',''))
+ result=process_job(ident,True,request.form['kids']=='yes',request.form.get('description',''),profile_id())
  if result in ('not_connected','no_job','old_file'): abort(400,result)
  return back(request.form.get('profile','default'))
+def run_platform(platform,profile=None):
+ sweep_stale_temp()
+ with db() as c:
+  # Mark stale in-flight work for review (never automatically retry an ambiguous publication).
+  stale=c.execute("UPDATE thunder_jobs SET status='Needs review',error='Interrupted upload: inspect destination before rescheduling' WHERE status='Uploading' AND started_at < now()-interval '30 minutes' RETURNING *").fetchall()
+  for r in stale: notice(c,r['profile_id'],'error','Interrupted upload — '+r['title'])
+ try:
+  if platform=='YouTube': result=process_job(profile=profile)
+  elif platform=='Facebook': result=process_facebook(profile=profile)
+  elif platform=='Verify': result='checked_'+str(verify_facebook(profile=profile))
+  else: raise ValueError('Unknown platform')
+ except Exception as e:
+  app.logger.warning('Scheduler %s: %s',platform,type(e).__name__); result='scheduler_error'
+ record_health(platform,result)
+ return result
+
 @app.post('/scheduler/run')
 def scheduler_run():
- with db() as c:
-  c.execute("UPDATE thunder_jobs SET status='Needs review',error='Interrupted upload: check destination platform before retry' WHERE status='Uploading' AND started_at < now()-interval '30 minutes'")
- result=process_job()
- if result=='no_job': result=process_facebook()
- return {'result':result}
+ platform=request.args.get('platform')
+ if platform not in (None,'YouTube','Facebook','Verify'): abort(400)
+ if not platform:
+  # Legacy callers still work: choose the least recently triggered platform.
+  with db() as c:
+   health={r['platform']:r['last_run'] for r in c.execute('SELECT * FROM thunder_health').fetchall()}
+  platform=min(('Facebook','YouTube','Verify'),key=lambda name:health.get(name) or datetime.min.replace(tzinfo=timezone.utc))
+ result=run_platform(platform)
+ return {'platform':platform,'result':result}, 502 if result=='scheduler_error' else 200
+
 @app.before_request
 def auth():
  if request.method=='GET' and request.path in ('/privacy','/terms','/data-deletion'): return
@@ -307,13 +470,16 @@ def home():
   connected=bool(c.execute('SELECT profile_id FROM thunder_connections WHERE profile_id=%s',(active,)).fetchone())
  with db() as c:
   facebook=c.execute('SELECT page_id,page_name FROM thunder_facebook WHERE profile_id=%s',(active,)).fetchone()
- return render_template('index.html',facebook=facebook,rows=rows, connected=connected, profiles=profiles, active=active, counts={k:sum(r['status'] in states for r in rows) for k,states in [('Pending',('Pending','Due - API not connected')),('Published',('Uploaded public','Published')),('Failed',('Needs review','Failed'))]})
+  health=c.execute('SELECT * FROM thunder_health ORDER BY platform').fetchall()
+  account_health={r['platform']:r['reason'] for r in c.execute('SELECT * FROM thunder_account_health WHERE profile_id=%s',(active,)).fetchall()}
+  unread=c.execute('SELECT count(*) AS n FROM thunder_notifications WHERE profile_id=%s AND NOT seen',(active,)).fetchone()['n']
+ return render_template('index.html',health=health,account_health=account_health,unread=unread,disk_free=shutil.disk_usage(tempfile.gettempdir()).free//1048576,facebook=facebook,rows=rows, connected=connected, profiles=profiles, active=active, counts={k:sum(r['status'] in states for r in rows) for k,states in [('Pending',('Pending','Due - API not connected')),('Published',('Uploaded public','Published')),('Failed',('Needs review','Failed'))]})
 @app.post('/smart/preview')
 def smart_preview():
  profile=profile_id()
  try:
   names=json.loads(request.form['names']); topic=request.form['topic']; daily=int(request.form['daily']); mode=request.form.get('mode','continue')
-  if mode not in ('continue','new','instant','gaps') or not isinstance(names,list) or not names: raise ValueError('Invalid batch')
+  if mode not in ('continue','new','instant','gaps') or not isinstance(names,list) or not names or any(not isinstance(n,str) for n in names): raise ValueError('Invalid batch')
   with db() as c:
    used={r['key'] for r in c.execute('SELECT key FROM thunder_title_memory').fetchall()}
    used.update(norm(r['title']) for r in c.execute('SELECT title FROM thunder_jobs').fetchall())
@@ -326,8 +492,14 @@ def smart_preview():
    selected=c.execute('SELECT * FROM thunder_topics WHERE id=%s',(norm(topic),)).fetchone()
    if not selected: raise ValueError('Choose a saved topic')
    library_rows=c.execute('SELECT * FROM thunder_topic_titles WHERE topic_id=%s ORDER BY key',(selected['id'],)).fetchall() if content_mode!='internal' else []
-  items=choose(selected['name'],names,used,extra,library_rows,selected['hashtags'],selected['keywords'],content_mode)
-  for item,date in zip(items,dates): item['scheduled']=date
+  platforms=json.loads(request.form.get('platforms','["YouTube"]'))
+  if not platforms or len(set(platforms))!=len(platforms) or any(x not in ('YouTube','Facebook') for x in platforms): raise ValueError('Select a connected platform')
+  language=request.form.get('language','English')
+  items=[{'scheduled':date,'publications':{}} for date in dates]
+  for platform in platforms:
+   choices=choose(selected['name'],names,used,extra,library_rows,selected['hashtags'],selected['keywords'],content_mode,language)
+   for item,choice in zip(items,choices):
+    used.add(norm(choice['title'])); item['publications'][platform]=choice
   return {'items':items}
  except ValueError as e: return {'error':str(e)},400
 @app.get('/smart/knowledge')
@@ -372,7 +544,7 @@ def smart_upload():
  profile=profile_id(); platforms=request.form.getlist('platform'); kids=request.form.get('kids'); mode=request.form.get('mode','continue')
  try: items=json.loads(request.form['items']); ids=json.loads(request.form['ids'])
  except Exception: abort(400,'Invalid metadata')
- if not ids or len(set(ids))!=len(ids) or len(items)!=len(ids) or not platforms or len(set(platforms))!=len(platforms) or any(x not in ('YouTube','Facebook') for x in platforms) or kids not in ('yes','no'): abort(400,'Invalid batch')
+ if mode not in ('continue','new','instant','gaps') or not ids or len(set(ids))!=len(ids) or len(items)!=len(ids) or not platforms or len(set(platforms))!=len(platforms) or any(x not in ('YouTube','Facebook') for x in platforms) or kids not in ('yes','no'): abort(400,'Invalid batch')
  with db() as c:
   c.execute('LOCK TABLE thunder_jobs IN EXCLUSIVE MODE'); c.execute('LOCK TABLE thunder_title_memory IN EXCLUSIVE MODE')
   drafts=[c.execute('SELECT * FROM thunder_drafts WHERE id=%s AND profile_id=%s FOR UPDATE',(i,profile)).fetchone() for i in ids]
@@ -382,19 +554,22 @@ def smart_upload():
   for platform in platforms:
    table='thunder_connections' if platform=='YouTube' else 'thunder_facebook'
    if not c.execute('SELECT profile_id FROM '+table+' WHERE profile_id=%s',(profile,)).fetchone(): abort(400,platform+' not connected')
-  used={norm(r['title']) for r in c.execute('SELECT title FROM thunder_jobs').fetchall()}
+  used=TitleHistory({r['key'] for r in c.execute('SELECT key FROM thunder_title_memory').fetchall()})
   occupied={r['scheduled'] for r in c.execute("SELECT scheduled FROM thunder_jobs WHERE profile_id=%s AND status IN ('Pending','Uploading','Due - API not connected')",(profile,)).fetchall()}
   for d,item in zip(drafts,items):
-   title=item['title'].strip(); k=norm(title)
-   if not k or len(title)>99 or len(item['description'])>5000 or k in used or not c.execute('INSERT INTO thunder_title_memory VALUES(%s) ON CONFLICT DO NOTHING RETURNING key',(k,)).fetchone(): abort(409,'Duplicate or invalid title; regenerate')
-   used.add(k)
+   publications=item.get('publications',{})
+   if set(publications)!=set(platforms): abort(400,'Platform selection changed; regenerate preview')
    date=datetime.fromisoformat(item['scheduled']).replace(tzinfo=IST)
    if mode=='instant': date=datetime.now(IST)
    elif date<=datetime.now(IST): abort(409,'Schedule expired; regenerate')
    utc=date.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M')
    if mode!='instant' and utc in occupied: abort(409,'Schedule conflict; regenerate')
+   occupied.add(utc)
    for platform in platforms:
-    c.execute('INSERT INTO thunder_jobs(id,title,platform,scheduled,file,status,auto_enabled,kids,description,profile_id) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',(uuid.uuid4().hex,title,platform,utc,d['file'],'Pending',True,kids=='yes',item['description'],profile))
+    pub=publications[platform]; title=pub['title'].strip(); k=norm(title)
+    if not k or len(title)>99 or len(pub['description'])>5000 or used.contains(title) or not c.execute('INSERT INTO thunder_title_memory VALUES(%s) ON CONFLICT DO NOTHING RETURNING key',(k,)).fetchone(): abort(409,'Duplicate, too similar or invalid title; regenerate')
+    used.add(title)
+    c.execute('INSERT INTO thunder_jobs(id,title,platform,scheduled,file,status,auto_enabled,kids,description,profile_id) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',(uuid.uuid4().hex,title,platform,utc,d['file'],'Pending',True,kids=='yes',pub['description'],profile))
    c.execute('UPDATE thunder_drafts SET committed=TRUE WHERE id=%s',(d['id'],))
  return {'ok':True,'url':'/?profile='+profile+'#queue'}
 
@@ -413,11 +588,16 @@ def upload():
  try:
   with db() as c:
    c.execute('LOCK TABLE thunder_jobs IN EXCLUSIVE MODE')
+   history=TitleHistory({r['key'] for r in c.execute('SELECT key FROM thunder_title_memory').fetchall()})
    for i,f in enumerate(files):
+    proposed=(title or os.path.splitext(f.filename)[0])[:99].strip()
+    if not norm(proposed) or history.contains(proposed):
+     proposed=metadata((title or os.path.splitext(f.filename)[0])[:60] or 'Video',[f.filename],used=history.keys)[0]['title']
+    history.add(proposed); c.execute('INSERT INTO thunder_title_memory VALUES(%s)',(norm(proposed),))
     ident=uuid.uuid4().hex; name='videos/'+ident+'.mp4'
     uploaded.append(name)
     client.upload_fileobj(f.stream,bucket(),name,ExtraArgs={'ContentType':'video/mp4'})
-    c.execute('INSERT INTO thunder_jobs(id,title,platform,scheduled,file,status,auto_enabled,kids,description,profile_id) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',(ident,title or secure_filename(f.filename),platform,(datetime.strptime(scheduled,'%Y-%m-%dT%H:%M')+timedelta(minutes=i*interval)).strftime('%Y-%m-%dT%H:%M'),name,'Pending',auto,kids=='yes' if kids in ('yes','no') else None,request.form.get('description','')[:5000],profile))
+    c.execute('INSERT INTO thunder_jobs(id,title,platform,scheduled,file,status,auto_enabled,kids,description,profile_id) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',(ident,proposed,platform,(datetime.strptime(scheduled,'%Y-%m-%dT%H:%M')+timedelta(minutes=i*interval)).strftime('%Y-%m-%dT%H:%M'),name,'Pending',auto,kids=='yes' if kids in ('yes','no') else None,request.form.get('description','')[:5000],profile))
  except Exception:
   for name in uploaded:
    try: client.delete_object(Bucket=bucket(),Key=name)
@@ -426,28 +606,94 @@ def upload():
  return back(request.form.get('profile','default'))
 @app.post('/delete/<ident>')
 def delete(ident):
+ profile=profile_id()
  with db() as c:
   c.execute('LOCK TABLE thunder_jobs IN EXCLUSIVE MODE')
-  r=c.execute("SELECT file FROM thunder_jobs WHERE id=%s AND status <> 'Uploading' FOR UPDATE",(ident,)).fetchone()
+  r=c.execute("SELECT file FROM thunder_jobs WHERE id=%s AND profile_id=%s AND status NOT IN ('Uploading','Submitted to Facebook') FOR UPDATE",(ident,profile)).fetchone()
   if r:
    c.execute('DELETE FROM thunder_jobs WHERE id=%s',(ident,))
    if r['file'].startswith('videos/') and not c.execute('SELECT 1 FROM thunder_jobs WHERE file=%s AND NOT file_cleaned',(r['file'],)).fetchone():
     storage().delete_object(Bucket=bucket(),Key=r['file'])
-   elif not r['file'].startswith('videos/'):
+   elif not (r['file'] or '').startswith('videos/'):
     try: os.remove(os.path.join(ROOT,os.path.basename(r['file'])))
     except FileNotFoundError: pass
  return back(request.form.get('profile','default'))
 @app.post('/edit/<ident>')
 def edit(ident):
+ profile=profile_id()
  scheduled=(datetime.strptime(request.form['scheduled'],'%Y-%m-%dT%H:%M')-timedelta(hours=5,minutes=30)).strftime('%Y-%m-%dT%H:%M')
- with db() as c: c.execute("UPDATE thunder_jobs SET title=%s,scheduled=%s,status='Pending' WHERE id=%s AND status IN ('Pending','Due - API not connected')",(request.form['title'],scheduled,ident))
+ with db() as c:
+  c.execute('LOCK TABLE thunder_jobs IN EXCLUSIVE MODE')
+  r=c.execute("SELECT title FROM thunder_jobs WHERE id=%s AND profile_id=%s AND status IN ('Pending','Due - API not connected') FOR UPDATE",(ident,profile)).fetchone()
+  if not r: abort(409,'Only pending jobs can be edited')
+  title=request.form['title'].strip()
+  if not norm(title) or len(title)>99: abort(400,'Invalid title')
+  if norm(title)!=norm(r['title']):
+   history=TitleHistory({x['key'] for x in c.execute('SELECT key FROM thunder_title_memory').fetchall()})
+   if history.contains(title): abort(409,'Title already used or too similar')
+   c.execute('INSERT INTO thunder_title_memory VALUES(%s)',(norm(title),))
+  c.execute("UPDATE thunder_jobs SET title=%s,scheduled=%s,status='Pending' WHERE id=%s",(title,scheduled,ident))
  return back(request.form.get('profile','default'))
+@app.template_filter('clock')
+def clock(value): return value.astimezone(IST).strftime('%d %b %Y, %H:%M IST')
 @app.template_filter('ist')
-def ist(value): return (datetime.strptime(value,'%Y-%m-%dT%H:%M')+timedelta(hours=5,minutes=30)).strftime('%Y-%m-%dT%H:%M')
+def ist(value):
+ try: return (datetime.strptime(value,'%Y-%m-%dT%H:%M')+timedelta(hours=5,minutes=30)).strftime('%Y-%m-%dT%H:%M')
+ except (TypeError,ValueError): return ''
 @app.post('/check')
 def check():
- with db() as c: c.execute("UPDATE thunder_jobs SET status='Due - API not connected' WHERE status='Pending' AND NOT auto_enabled AND scheduled<=%s",(datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M'),))
- return redirect('/')
+ profile=profile_id(); platform=request.form.get('platform','Facebook')
+ if platform not in ('YouTube','Facebook','Verify'): abort(400)
+ with db() as c: c.execute("UPDATE thunder_jobs SET status='Due - API not connected' WHERE profile_id=%s AND status='Pending' AND NOT auto_enabled AND scheduled<=%s",(profile,datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M'),))
+ result=run_platform(platform,profile); flash(platform+': '+result.replace('_',' ')); return back(profile)
+
+@app.get('/notifications')
+def notifications():
+ profile=profile_id()
+ with db() as c:
+  rows=c.execute('SELECT id,kind,message,created,seen FROM thunder_notifications WHERE profile_id=%s ORDER BY id DESC LIMIT 50',(profile,)).fetchall()
+  n=c.execute('SELECT count(*) AS n FROM thunder_notifications WHERE profile_id=%s AND NOT seen',(profile,)).fetchone()['n']
+ return {'items':rows,'unread':n}
+
+@app.post('/notifications/read')
+def notifications_read():
+ profile=profile_id()
+ with db() as c: c.execute('UPDATE thunder_notifications SET seen=TRUE WHERE profile_id=%s',(profile,))
+ return {'ok':True}
+
+@app.post('/reschedule')
+def reschedule():
+ profile=profile_id(); ids=list(dict.fromkeys(request.form.getlist('job')))
+ if not ids or len(ids)>100: abort(400,'Select 1–100 jobs at a time')
+ if request.form.get('confirm')!='yes': abort(400,'Confirm destination inspection before retry')
+ try:
+  begin=datetime.fromisoformat(request.form['start']).replace(tzinfo=IST).astimezone(timezone.utc)
+  spacing=int(request.form.get('spacing','60'))
+  if begin<=datetime.now(timezone.utc) or not 1<=spacing<=10080: raise ValueError()
+ except (KeyError,ValueError): abort(400,'Choose future IST time and valid spacing')
+ with db() as c:
+  c.execute('LOCK TABLE thunder_jobs IN EXCLUSIVE MODE')
+  rows=c.execute("SELECT * FROM thunder_jobs WHERE id=ANY(%s) AND profile_id=%s AND status IN ('Needs review','Failed') ORDER BY scheduled,id FOR UPDATE",(ids,profile)).fetchall()
+  if len(rows)!=len(ids): abort(409,'Only failed jobs can be rescheduled')
+  if any(r['file_cleaned'] or not (r['file'] or '').startswith('videos/') or r['youtube_id'] or (r['facebook_id'] and r['publish_stage']!='verified_failed') for r in rows): abort(409,'Check remote status first; only confirmed failed or unsent jobs with retained video can be retried')
+  history=TitleHistory({r['key'] for r in c.execute('SELECT key FROM thunder_title_memory').fetchall()})
+  occupied=[r['scheduled'] for r in c.execute("SELECT scheduled FROM thunder_jobs WHERE profile_id=%s AND status IN ('Pending','Uploading','Due - API not connected')",(profile,)).fetchall()]
+  if request.form.get('placement','gaps')=='continue' and occupied:
+   latest=datetime.fromisoformat(max(occupied)).replace(tzinfo=timezone.utc)+timedelta(minutes=spacing)
+   begin=max(begin,latest)
+  if any(r['platform']=='YouTube' and r['kids'] is None for r in rows) and request.form.get('kids') not in ('yes','no'): abort(400,'Choose audience for legacy YouTube videos')
+  slots=allocate_slots(len(rows),begin,occupied,spacing)
+  for r,slot in zip(rows,slots):
+   storage().head_object(Bucket=bucket(),Key=r['file'])
+   title=r['title']
+   if request.form.get('new_title')=='yes':
+    topic='Lord Buddha' if 'buddha' in title.lower() else 'Lord Hanuman' if 'hanuman' in title.lower() else title[:40]
+    title=metadata(topic,[r['file']],used=history.keys)[0]['title']
+    history.add(title); c.execute('INSERT INTO thunder_title_memory VALUES(%s)',(norm(title),))
+   if r['facebook_id']: notice(c,profile,'info','Confirmed failed Facebook Reel '+r['facebook_id']+' rescheduled')
+   c.execute("UPDATE thunder_jobs SET scheduled=%s,title=%s,status='Pending',auto_enabled=TRUE,kids=COALESCE(kids,%s),error=NULL,started_at=NULL,checked_at=NULL,facebook_id=NULL,publish_stage=NULL WHERE id=%s",(slot,title,request.form.get('kids')=='yes',r['id']))
+  notice(c,profile,'info',f'Rescheduled {len(rows)} failed jobs')
+ flash(f'{len(rows)} videos rescheduled.'); return back(profile,'failed')
 @app.post('/cleanup')
 def cleanup():
  ident=profile_id(); mode=request.form.get('mode')
@@ -461,4 +707,10 @@ def cleanup():
    if mode=='history': c.execute('DELETE FROM thunder_jobs WHERE id=%s',(r['id'],))
    else: c.execute('UPDATE thunder_jobs SET file_cleaned=TRUE WHERE id=%s',(r['id'],))
  return back(ident,'settings')
+@app.errorhandler(400)
+@app.errorhandler(409)
+def friendly_error(error):
+ if request.path.startswith(('/smart/','/topics/')): return {'error':error.description},error.code
+ return render_template('error.html',message=error.description,profile=request.values.get('profile','default')),error.code
+
 if __name__=='__main__': app.run(port=int(os.getenv('PORT','5000')))
