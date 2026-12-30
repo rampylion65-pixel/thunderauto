@@ -1,10 +1,73 @@
-THUNDERAUTO V15.2 — Deployment and Recovery Guide
+THUNDERAUTO V16.0 — Deployment and Recovery Guide
 ===============================================
-IMPORTANT: This is an upgrade of the uploaded V14 application, not a new
+IMPORTANT: This is an upgrade of the uploaded V15.2 application, not a new
 database. Back up your PostgreSQL database and old GitHub code before deploying.
 Do NOT delete your old Render service or disconnect existing social accounts
 until you have verified the upgraded service. No real social posts were made
 during testing. The following steps are for your own authorized channels/Pages.
+
+NEW IN V16.0 — UNIQUE TITLES & OPT-IN AUTO COMMENTS
+----------------------------------------------------
+1) Back up the existing GitHub repository and PostgreSQL database. Extract this
+   full ZIP, replace the existing app source (including new engagement.py,
+   engagement_runtime.py, templates/engagement.html, static/engagement.js),
+   commit and push to your existing Render-connected GitHub repository. Retain
+   the same Render service, environment variables, APP_SECRET_KEY, PostgreSQL
+   database, R2 bucket, existing scheduler worker and scheduler token. Migrations
+   only add new settings, comment memory/test tables and job columns.
+2) After Render deploy succeeds, open the existing ThunderAuto admin page.
+   Existing uploads, old published history and scheduled dates remain untouched.
+   Auto Comments is OFF by default. No account is disconnected by this upgrade.
+3) In Google Auth Platform > Data Access, add
+      https://www.googleapis.com/auth/youtube.force-ssl
+   alongside youtube.upload. On Meta, grant pages_manage_engagement alongside
+   the existing permissions; if using META_CONFIG_ID (Facebook Login for Business),
+   add this permission to that configuration. App Review/verification may apply.
+   Reconnect each intended channel and Page from ThunderAuto Accounts to obtain
+   a token with the new grants. Do not delete existing profiles or reset tokens
+   by changing APP_SECRET_KEY. Old tokens can continue video publishing but
+   may be unable to comment until reauthorized.
+4) Go to Auto Comments. Select the target profile via the existing sidebar.
+   Choose YouTube or Facebook, give a direct public video URL, type a relevant
+   manual test comment, confirm and Send test comment. A successful API response
+   records a real comment ID. Use an owned test video for the most reliable
+   result. Tests are individual; a shorter Facebook share URL is not a direct
+   video ID. Meta can reject comments if the Page cannot moderate the object.
+   A test is not a bulk commenting capability and does not turn automation on.
+5) Save a profile category and marketplace, or leave category Auto: the saved
+   Smart Upload topic, title/description, profile name and last recognized
+   topic are used; unclear categories are marked Not sent. Select
+   Enable for this profile & existing schedule. Or confirm Enable for all
+   scheduled posts & future posts. It applies to existing profiles; new
+   profiles start paused. No schedule or video is recreated or rescheduled.
+6) Exactly one first-party comment is queued per eligible job. Existing pending,
+   uploading and Facebook-submitted jobs are covered; older already-public
+   history is deliberately excluded. YouTube must be public and not for kids;
+   Facebook must be confirmed Published. The comment includes a relevant
+   WhyFasty category link + affiliate disclosure. Links in YouTube Shorts
+   comments are non-clickable by YouTube design; set channel profile links too.
+7) Statuses: Queued, Sending, Posted, Retry (read-only processing delay),
+   Not sent (known no comment was sent), Needs review (uncertain outcome),
+   Skipped. Never retry an uncertain delivery blindly. The durable global
+   comment memory prevents exact normalized auto-comment reuse; the finite
+   template pool stops safely if exhausted. Pause settings any time; an
+   already-submitted comment cannot be recalled. Live permissions and video
+   eligibility still depend on the platforms.
+8) Smart Upload > review: click Regenerate titles to refresh titles and
+   generated descriptions without moving schedule slots. Previously scheduled
+   titles remain in permanent memory, including deleted jobs. Preview titles
+   excluded within the current wizard session; the commit checks global title
+   memory and near-duplicates again. Topic-specific templates are included
+   locally (no new AI API key); add new phrases/library titles if a topic pool
+   runs out. This is not a video-content or live-trend analysis service.
+9) The existing V15.2 dispatch worker and GitHub backup transport generic task
+   objects and can process the additional Comment task without a worker change.
+   Review Comment status and actual comment ID before enabling all profiles.
+
+Testing: run PYTHONPATH=. python -m unittest discover -s tests -p 'test_*.py'
+and the existing disposable PostgreSQL integration test. Do not test against
+production data. All automated tests use fake or local data; real comments
+require the administrator's explicitly confirmed test after deployment.
 
 NEW IN V15.2 — ALL-PROFILE AUTOMATIC SCHEDULER
 ------------------------------------------------
@@ -49,8 +112,9 @@ SET UP THE PRIMARY CLOUDFLARE 1-MINUTE CRON (after deploying V15.2)
    it expires after 15 minutes. An interrupted upload is paused for review
    instead of blindly retrying. Do not repeatedly press Run workflow.
 
-No account reconnect is needed solely for this update if the original database,
+Existing video upload grants remain usable if the original database,
 APP_SECRET_KEY, R2 and OAuth credentials are unchanged and tokens remain valid.
+V16 comment permissions require reauthorization of accounts lacking those grants.
 Create a distinct profile for every Facebook Page/YouTube channel you intend to
 manage and make sure it is connected. Only connected, eligible work is dispatched.
 

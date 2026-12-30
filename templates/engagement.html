@@ -1,0 +1,89 @@
+<div class="page" id="comments">
+  <section>
+    <div class="row between"><h2>Auto Comments</h2><span class="label {{'neutral' if engagement.settings.enabled else 'wait'}}">{{'Enabled for this profile' if engagement.settings.enabled else 'Paused for this profile'}}</span></div>
+    <div class="stats">
+      <div class="stat"><small>Existing scheduled jobs</small><strong>{{engagement.eligible}}</strong></div>
+      <div class="stat"><small>Queued / retry</small><strong>{{engagement.counts.get('Queued',0)+engagement.counts.get('Retry',0)}}</strong></div>
+      <div class="stat"><small>Posted</small><strong>{{engagement.counts.get('Posted',0)}}</strong></div>
+      <div class="stat"><small>Needs attention</small><strong>{{engagement.counts.get('Not sent',0)+engagement.counts.get('Needs review',0)}}</strong></div>
+    </div>
+    <p>Send one relevant, uniquely worded WhyFasty comment after each eligible video is public. Existing video times, title history, source files and publishing status are not changed. Old already-published videos are not backfilled.</p>
+    <div class="grid2">
+      <div class="account">
+        <h3>Category & marketplace</h3>
+        <form method="post" action="/engagement/save">
+          {{fields()}}
+          <label for="commentCategory">Profile category</label>
+          <select name="category" id="commentCategory"><option value="" {% if not engagement.settings.category %}selected{% endif %}>Auto-detect from saved topic, video or profile</option>{% for key,item in engagement.categories.items() %}<option value="{{key}}" {% if engagement.settings.category==key %}selected{% endif %}>{{item[0]}}</option>{% endfor %}</select>
+          <label for="commentMarket">WhyFasty marketplace</label>
+          <select id="commentMarket" name="market">{% for key,label in engagement.markets.items() %}<option value="{{key}}" {% if engagement.settings.market==key %}selected{% endif %}>{{label}}</option>{% endfor %}</select>
+          {% if engagement.settings.last_category and engagement.settings.last_category in engagement.categories %}<p>Remembered topic: <strong>{{engagement.categories[engagement.settings.last_category][0]}}</strong></p>{% endif %}
+          <p id="commentLinkPreview" class="comment-preview" aria-live="polite"></p>
+          <div class="toolbar">
+            <button name="action" value="save" type="submit" class="secondary">Save category</button>
+            <button name="action" value="enable" type="submit" data-comment-enable>Enable for this profile & existing schedule</button>
+            {% if engagement.settings.enabled %}<button name="action" value="disable" type="submit" class="secondary">Pause comments</button>{% endif %}
+          </div>
+        </form>
+      </div>
+      <div class="account">
+        <h3>One-click enable all profiles</h3>
+        <p>Use the saved category and market in each profile, otherwise automatic detection. Applies to existing pending, in-flight and future jobs for all current profiles; ambiguous categories are held for review.</p>
+        <form method="post" action="/engagement/enable-all">
+          {{fields()}}<label><input type="checkbox" name="confirm" value="yes" required> I want one automatic comment on eligible videos across all current profiles.</label>
+          <button type="submit">Enable for all scheduled posts & future posts</button>
+        </form>
+        <p>Future newly-created profiles start paused. Pause or customize any profile using the profile selector.</p>
+      </div>
+    </div>
+  </section>
+  <section>
+    <div class="row between"><h2>Test a real comment</h2><span class="label neutral">One video · current profile</span></div>
+    <p>Select the desired profile in the sidebar, choose its connected account, paste a direct video link and enter a relevant comment. This posts exactly one real comment if permitted. Use your own video for a reliable test; it does not enable auto comments.</p>
+    <form method="post" action="/engagement/test">
+      {{fields()}}
+      <div class="formgrid"><div>
+        <label for="testPlatform">Connected platform</label>
+        <select id="testPlatform" name="platform" required>
+          <option value="">Choose account</option>
+          <option value="YouTube" {% if not connected %}disabled{% endif %}>YouTube {{'— connected' if connected else '— reconnect'}}</option>
+          <option value="Facebook" {% if not facebook %}disabled{% endif %}>Facebook {{'— '+facebook.page_name if facebook else '— reconnect'}}</option>
+        </select>
+      </div><div>
+        <label for="testVideoUrl">Direct video URL</label>
+        <input id="testVideoUrl" type="url" name="video_url" required placeholder="https://www.youtube.com/watch?v=…" maxlength="500">
+      </div></div>
+      <label for="testCommentText">Comment text</label>
+      <textarea id="testCommentText" name="message" maxlength="1000" required rows="3" placeholder="Write a relevant test comment."></textarea>
+      <label><input type="checkbox" name="confirm" value="yes" required> I understand this posts a real comment from the selected account and is appropriate for this video.</label>
+      <button type="submit" {% if not connected and not facebook %}disabled{% endif %}>Send test comment</button>
+    </form>
+    {% if engagement.tests %}
+    <h3>Recent tests</h3>
+    {% for t in engagement.tests %}
+    <div class="listrow"><div class="grow"><strong>{{t.platform}} · {{t.target_id}}</strong><p class="comment-text">{{t.message}}</p><small>{{t.created|clock}}</small>{% if t.comment_id %}<p>Comment ID: {{t.comment_id}}</p>{% endif %}{% if t.error %}<p class="error">{{t.error}}</p>{% endif %}</div><span class="label {{'fail' if t.status in ['Not sent','Needs review'] else 'neutral'}}">{{t.status}}</span></div>
+    {% endfor %}
+    {% endif %}
+  </section>
+  <section>
+    <div class="row between"><h2>Comment activity</h2><form method="post" action="/engagement/run">{{fields()}}<button class="secondary" type="submit">Process next eligible comment</button></form></div>
+    <p>Only confirmed public posts are eligible. For ambiguous submissions, inspect the platform before taking any action. No automatic repeat after an uncertain send. A confirmed unsent comment can be retried after fixing the issue.</p>
+    <div class="comment-filter toolbar"><input id="commentSearch" placeholder="Search activity" aria-label="Search comment activity"><select id="commentStateFilter" aria-label="Filter comment status"><option value="">All statuses</option>{% for state in ['Queued','Retry','Sending','Posted','Not sent','Needs review','Skipped'] %}<option>{{state}}</option>{% endfor %}</select></div>
+    <div id="commentActivity">
+    {% for r in engagement.rows %}
+    <div class="listrow comment-row" data-comment-state="{{r.comment_state}}">
+      <div class="grow"><strong>{{r.title}}</strong><p>{{r.platform}} · {{r.status}} · {{r.scheduled|ist|replace('T',' ')}} IST</p>
+      {% if r.comment_category and r.comment_category in engagement.categories %}<small>{{engagement.categories[r.comment_category][0]}}</small>{% endif %}
+      {% if r.comment_text %}<p class="comment-text">{{r.comment_text}}</p>{% endif %}
+      {% if r.comment_id %}<small>Comment ID: {{r.comment_id}}</small>{% endif %}
+      {% if r.comment_error %}<p class="error">{{r.comment_error}}</p>{% endif %}</div>
+      <div class="comment-actions"><span class="label {{'fail' if r.comment_state in ['Not sent','Needs review'] else 'wait' if r.comment_state in ['Queued','Retry','Sending'] else 'neutral'}}">{{r.comment_state}}</span>
+      {% if r.comment_state=='Not sent' %}<form method="post" action="/engagement/retry/{{r.id}}">{{fields()}}<button class="secondary">Retry</button></form>{% endif %}
+      {% if r.comment_state in ['Queued','Retry','Not sent'] %}<form method="post" action="/engagement/skip/{{r.id}}">{{fields()}}<button class="secondary">Skip</button></form>{% endif %}</div>
+    </div>
+    {% else %}<p>No comment jobs yet. Test the connection, then enable automatic comments.</p>{% endfor %}
+    </div>
+  </section>
+  <section><h2>Platform requirements</h2><p>Reconnect each channel or Page after granting comment permissions. YouTube Shorts URLs in comments are not clickable; use your channel profile links too. Videos with disabled comments, made-for-kids content, unsupported Facebook videos, authorization errors and restricted accounts cannot be forced to accept comments.</p><a class="linkbutton" href="#accounts">Manage social accounts</a></section>
+</div>
+<script src="/static/engagement.js"></script>

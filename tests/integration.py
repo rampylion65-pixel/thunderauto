@@ -202,6 +202,65 @@ try:
  counts=a.overview_counts([{'status':status} for status in ('Pending','Published','Submitted to Facebook','Uploading','Needs review','Uploaded private','New status')])
  assert sum(counts.values())==7 and all(v==1 for v in counts.values()),counts
  assert client.get('/?profile=dispatch-a',headers=auth).status_code==200
+ # V16 comment opt-in: actual PostgreSQL mutations, mocked provider writes.
+ from engagement_runtime import queue_new, due_comment_tasks, NotSent
+ from engagement import comment_key
+ with a.db() as c:
+  c.execute("INSERT INTO thunder_profiles(id,name) VALUES('comment-demo','Ocean Demo'),('comment-other','Gadget Demo')")
+  c.execute("INSERT INTO thunder_connections(profile_id,token) VALUES('comment-demo','mock-token'),('comment-other','mock-token')")
+  for jid,status,platform,remote,kids in [('comment-pending','Pending','YouTube',None,False),('comment-old-public','Uploaded public','YouTube','old-video',False),('comment-kids','Pending','YouTube',None,True),('comment-fb-submitted','Submitted to Facebook','Facebook','123456789',False)]:
+   c.execute("INSERT INTO thunder_jobs(id,title,platform,scheduled,file,status,auto_enabled,kids,profile_id,youtube_id,facebook_id) VALUES(%s,%s,%s,%s,%s,%s,true,%s,'comment-demo',%s,%s)",(jid,'Ocean '+jid,platform,future,'videos/mock.mp4',status,kids,remote if platform=='YouTube' else None,remote if platform=='Facebook' else None))
+  c.execute("INSERT INTO thunder_jobs(id,title,platform,scheduled,file,status,auto_enabled,kids,profile_id) VALUES('comment-other-pending','Gadgets demo','YouTube',%s,'videos/mock.mp4','Pending',true,false,'comment-other')",(future,))
+  before=c.execute("SELECT id,title,scheduled,file,status FROM thunder_jobs WHERE profile_id LIKE 'comment-%' ORDER BY id").fetchall()
+ settings={'csrf':csrf,'profile':'comment-demo','category':'ocean','market':'US','action':'enable'}
+ assert client.post('/engagement/save',headers=auth,data=settings).status_code==302
+ with a.db() as c:
+  after=c.execute("SELECT id,title,scheduled,file,status FROM thunder_jobs WHERE profile_id LIKE 'comment-%' ORDER BY id").fetchall()
+  assert before==after, (before,after)
+  state={r['id']:r['comment_state'] for r in c.execute("SELECT id,comment_state FROM thunder_jobs WHERE profile_id LIKE 'comment-%'").fetchall()}
+  assert state=={'comment-pending':'Queued','comment-old-public':'Off','comment-kids':'Off','comment-fb-submitted':'Queued','comment-other-pending':'Off'},state
+  assert not any(t['profile']=='comment-demo' for t in due_comment_tasks(c))
+  c.execute("UPDATE thunder_jobs SET status='Uploaded public',youtube_id='ABCdef12_-3' WHERE id='comment-pending'")
+  assert any(t['job']=='comment-pending' for t in due_comment_tasks(c))
+ with patch.object(a.engagement,'prepare',return_value=lambda:'mock-comment-1') as prepare:
+  assert a.engagement.process('comment-demo','comment-pending')=='comment_posted'
+  assert a.engagement.process('comment-demo','comment-pending')=='no_comment'
+  assert prepare.call_count==1
+  assert 'https://whyfasty.com/ocean?market=US' in prepare.call_args.args[4]
+ with a.db() as c:
+  row=c.execute("SELECT comment_state,comment_id,comment_text,scheduled FROM thunder_jobs WHERE id='comment-pending'").fetchone()
+  assert row['comment_state']=='Posted' and row['comment_id']=='mock-comment-1' and row['scheduled']==future
+  assert c.execute('SELECT key FROM thunder_comment_memory WHERE key=%s',(comment_key(row['comment_text']),)).fetchone()
+  c.execute("INSERT INTO thunder_jobs(id,title,platform,scheduled,file,status,auto_enabled,kids,profile_id) VALUES('comment-new','New ocean facts','YouTube',%s,'videos/mock.mp4','Pending',true,false,'comment-demo')",(future,))
+  queue_new(c,'comment-new','comment-demo','YouTube',False,'Ocean')
+  assert c.execute("SELECT comment_state FROM thunder_jobs WHERE id='comment-new'").fetchone()['comment_state']=='Queued'
+  c.execute("UPDATE thunder_jobs SET status='Uploaded public',youtube_id='XYZdef12_-3' WHERE id='comment-new'")
+ with patch.object(a.engagement,'prepare',return_value=lambda: (_ for _ in ()).throw(TimeoutError('uncertain'))):
+  assert a.engagement.process('comment-demo','comment-new')=='comment_needs_review'
+  assert a.engagement.process('comment-demo','comment-new')=='no_comment'
+ assert client.post('/engagement/retry/comment-new',headers=auth,data={'csrf':csrf,'profile':'comment-demo'}).status_code==409
+ # Test send explicitly authenticated + confirmed, selected profile, one target.
+ test={'csrf':csrf,'profile':'comment-other','platform':'YouTube','video_url':'https://youtu.be/ABCdef12_-3','message':'A relevant test comment','confirm':'yes'}
+ assert client.post('/engagement/test',headers=auth,data={**test,'confirm':''}).status_code==400
+ with patch.object(a.engagement,'prepare',return_value=lambda:'test-comment-id') as prepare:
+  assert client.post('/engagement/test',headers=auth,data=test).status_code==302
+  assert client.post('/engagement/test',headers=auth,data=test).status_code==409
+  assert prepare.call_count==1 and prepare.call_args.args[:3]==('comment-other','YouTube','ABCdef12_-3')
+ with a.db() as c:
+  assert c.execute("SELECT status FROM thunder_comment_tests WHERE profile_id='comment-other'").fetchone()['status']=='Posted'
+ assert client.post('/engagement/enable-all',headers=auth,data={'csrf':csrf,'profile':'comment-demo','confirm':'yes'}).status_code==302
+ with a.db() as c:
+  assert c.execute("SELECT comment_state FROM thunder_jobs WHERE id='comment-other-pending'").fetchone()['comment_state']=='Queued'
+  assert c.execute("SELECT comment_state FROM thunder_jobs WHERE id='comment-old-public'").fetchone()['comment_state']=='Off'
+ # Same-page preview regeneration excludes prior titles and preserves slots.
+ data={'csrf':csrf,'profile':'comment-demo','names':'["ocean.mp4"]','topic':'Lord Buddha','daily':'2','start':future[:10],'mode':'continue','platforms':'["YouTube","Facebook"]','language':'English'}
+ first=client.post('/smart/preview',headers=auth,data=data); assert first.status_code==200,first.json
+ first=first.json['items']; old_titles=[p['title'] for item in first for p in item['publications'].values()]
+ second=client.post('/smart/preview',headers=auth,data={**data,'retained_dates':json.dumps([x['scheduled'] for x in first]),'exclude_titles':json.dumps(old_titles)})
+ assert second.status_code==200,second.json
+ assert [x['scheduled'] for x in second.json['items']]==[x['scheduled'] for x in first]
+ assert not set(old_titles)&{p['title'] for item in second.json['items'] for p in item['publications'].values()}
+ print('PASS: V16 opt-in backfill, no schedule changes, public-only delivery, one comment per job, uncertainty hold, manual test, global enable, same-date title regeneration.')
  print('PASS: all-profile dispatch, platform independence, blocked/busy exclusion, exact task and future-job safety, lease/replay guards, profile health, complete overview counts.')
  print('PASS: Smart reschedule authorization, profile isolation, read-only preview, signed stale/replay checks, no publishing, future preservation, duplicates paused, safe atomic application.')
  print('PASS: legacy migration/token decryption, real PostgreSQL, authorization/CSRF, Facebook submit + verify, independent scheduler, reschedule, unique dual-platform titles + duplicate rejection, auth blocking, notifications and dashboard.')

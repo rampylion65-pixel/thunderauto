@@ -1,0 +1,18 @@
+ThunderAuto V16.0 — verification
+================================
+32 offline unittest cases passed (15 original and 17 added).
+* Original dispatch, engine, title history and reschedule tests.
+* Category recognition, market links, distinct comment templates and URL validation.
+* Simulated PostgreSQL statements and worker state transitions; public-only,
+  no reschedule, no repeated submission after timeout, preflight wait and pause.
+* Mocked YouTube/Facebook comment payloads, ownership and audience preflight.
+* Python compilation, real Jinja rendering with sample/empty states, rendered
+  JavaScript and static JavaScript syntax checks passed.
+* Added disposable PostgreSQL integration cases to tests/integration.py.
+  These could not be executed in the scratch environment (no PostgreSQL server
+  or full Flask/Google/psycopg dependencies); run there only with a test DB URL.
+* No real accounts, API tokens, social comments, production data or services
+  were accessed or changed. Live credentials and permission checks require
+  the administrator's one-comment test after deploying/reconnecting.
+* WhyFasty category URLs follow the supplied source's routes and marketplace
+  query scheme; live external route availability was not confirmed.

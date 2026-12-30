@@ -50,6 +50,44 @@ OPENERS=[
  "Pause and Reflect: {angle} Today | {topic}", "{goal} Begins with {angle} — {topic}",
  "A Fresh Look at {angle} When Seeking {goal} | {topic}",
  "Bring {angle} into Moments of Uncertainty | {topic}", "The Everyday Meaning of {angle} | {topic}"]
+# Topic-specific English title vocabulary. Titles stay descriptive rather than inventing
+# facts about a video the app has not inspected.
+CATEGORY_ANGLES={
+ 'gadgets':['Smart Home Gear','Desk Tech','Phone Accessories','Portable Tech','Everyday Gadgets','Useful Electronics','Travel Tech','Charging Essentials','Compact Devices','Tech Upgrades','Wireless Accessories','Practical Tools'],
+ 'home':['Space Saving Ideas','Home Organization','Daily Essentials','Decor Finds','Cozy Spaces','Storage Solutions','Bedroom Details','Everyday Upgrades','Practical Home Goods','Simple Home Ideas','Useful Accessories'],
+ 'kitchen':['Kitchen Essentials','Cooking Tools','Meal Prep Gear','Storage Ideas','Useful Utensils','Countertop Finds','Practical Gadgets','Everyday Kitchen Upgrades'],
+ 'beauty':['Personal Care','Everyday Beauty','Beauty Essentials','Skincare Accessories','Simple Routines','Grooming Tools','Travel Finds','Hair Care Accessories'],
+ 'fashion':['Everyday Style','Classic Accessories','Wardrobe Essentials','Practical Bags','Smart Outfit Details','Travel Style','Versatile Finds','Timeless Pieces'],
+ 'fitness':['Exercise Gear','Home Workouts','Movement Essentials','Training Accessories','Recovery Tools','Fitness Finds','Workout Spaces','Practical Equipment'],
+ 'car':['Car Care','Vehicle Accessories','Road Trip Essentials','Practical Tools','Driving Essentials','Emergency Gear','Everyday Car Finds','Travel Accessories'],
+ 'pets':['Pet Care Essentials','Feeding Accessories','Comfortable Spaces','Playtime Finds','Grooming Tools','Everyday Pet Gear','Practical Pet Products','Pet Organization'],
+ 'travel':['Packing Essentials','Portable Accessories','Comfort Finds','Travel Organization','Road Trip Gear','Space Saving Tools','Practical Travel Finds','Weekend Essentials'],
+ 'trending':['Everyday Discoveries','Interesting Finds','Useful Accessories','Creative Ideas','Practical Upgrades','Curated Picks','Fresh Perspectives','Unexpected Finds'],
+ 'wildlife':['Birds','Wild Animals','Natural Habitats','Nature Watching','Amazing Creatures','Animal Adaptations','Wild Places','Biodiversity','Nature Discoveries','Birdwatching'],
+ 'baby':['Everyday Parenting','Nursery Essentials','Baby Care','Storage Finds','Bath Time','Practical Baby Gear','Family Routines','Parenting Accessories'],
+ 'success':['Workspace Ideas','Productivity','Personal Growth','Business Books','Focus and Habits','Planning Tools','Daily Routines','Professional Development','Time Management','Desk Essentials'],
+ 'history':['Ancient Worlds','Historical Objects','World History','Historic Places','Cultural Heritage','Archaeology','Remarkable Artifacts','Past Civilizations','Historical Books','Lost Stories'],
+ 'horror':['Haunted Stories','Spooky Atmosphere','Dark Folklore','Horror Books','Mystery','Creepy Decor','Unusual Tales','Classic Horror','Spooky Collectibles'],
+ 'luxury':['Elegant Details','Timeless Design','Premium Accessories','Luxury Style','Classic Decor','Refined Spaces','Quality Finds','Everyday Elegance','Collectible Pieces'],
+ 'discover':['Unexpected Finds','Interesting Discoveries','Curious Details','Fresh Ideas','Practical Products','Surprising Themes','Creative Finds','Everyday Curiosities'],
+ 'ocean':['Deep Sea Wonders','Marine Life','Sea Turtles','Ocean Mysteries','Coral Reefs','Underwater Worlds','Aquatic Creatures','Ocean Discoveries','Marine Habitats','Sea Inspired Finds'],
+}
+CATEGORY_PATTERNS=[
+ '{angle}: A Closer Look at {topic}', 'Discover {angle} | {topic}', '{topic}: Exploring {angle}',
+ 'A Fresh Look at {angle} — {topic}', '{angle} Worth Exploring | {topic}', 'The Fascination of {angle} | {topic}',
+ '{topic} in Focus: {angle}', 'What Makes {angle} Interesting? | {topic}', 'Exploring {angle} with {topic}',
+ 'A Little More About {angle} | {topic}', 'Beyond the Basics: {angle} | {topic}',
+ 'What to Know About {angle} | {topic}', '{topic} Discoveries: {angle}',
+ 'Take a Look at {angle} — {topic}', 'The World of {angle} | {topic}', '{angle} and Everyday Curiosity | {topic}',
+ 'Finding Inspiration in {angle} — {topic}', 'A New Perspective on {angle} | {topic}',
+ '{topic}: {angle} for Curious Viewers', '{angle} to Explore Next | {topic}',
+ '{topic} and the Appeal of {angle}', '{angle}: Ideas and Discoveries | {topic}',
+ '{topic} Spotlight: {angle}', 'A Quick Look at {angle} | {topic}',
+ 'Exploring the Details of {angle} — {topic}', '{angle} Through a Fresh Lens | {topic}',
+ 'Discovering More About {angle} — {topic}', 'Why Explore {angle}? | {topic}',
+ '{angle} and New Perspectives | {topic}', 'The Curiosity Behind {angle} — {topic}',
+ 'From {angle} to {goal} | {topic}', '{topic}: {angle} and {goal}', 'Explore {angle} for {goal} | {topic}',
+]
 HINDI_ANGLES=['करुणा','धैर्य','मन की शांति','दया','ध्यान','साहस','विश्वास','विनम्रता','क्षमा','संयम','आत्मचिंतन','सकारात्मक सोच','संतुलन','आशा','सादगी']
 HINDI_GOALS=['शांत जीवन','नई शुरुआत','आत्मिक विकास','जीवन की समझ','मन की स्पष्टता','प्रेरणा','आत्मविश्वास','सच्ची खुशी']
 HINDI_PATTERNS=['{topic}: {angle} का महत्व','{angle} से {goal} की ओर | {topic}','{topic} और {angle} की शक्ति','{goal} के लिए {angle} क्यों जरूरी है? | {topic}','{topic}: {angle} से जुड़ी एक सीख','{angle} को जीवन में अपनाएँ | {topic}','{topic} के साथ {goal} पर चिंतन','{angle} और {goal}: एक नया दृष्टिकोण | {topic}','जीवन के कठिन समय में {angle} | {topic}']
@@ -64,6 +102,11 @@ def metadata(topic,names,language='English',used=(),extra=()):
  else:
   angles=(BUDDHA if any(x in topic.lower() for x in ['buddha','buddhist','buddhism']) else HANUMAN if any(x in topic.lower() for x in ['hanuman','bajrangbali']) else GENERAL)+list(extra)
   goals=GOALS; patterns=OPENERS
+  # Import lazily: engagement uses norm() from this module.
+  from engagement import detect_category
+  category=detect_category(topic)
+  if category in CATEGORY_ANGLES:
+   angles=CATEGORY_ANGLES[category]+list(extra); patterns=CATEGORY_PATTERNS
  history=TitleHistory(used); candidates={}
  for p,a,g in itertools.product(patterns,angles,goals):
   t=p.format(topic=topic,angle=a,goal=g)
@@ -72,7 +115,7 @@ def metadata(topic,names,language='English',used=(),extra=()):
  for t in pool:
   if history.contains(t): continue
   history.add(t); a=candidates[t]
-  desc=(f'{t}। {topic} के विषय पर एक चिंतन।' if language=='Hindi' else f'{t}. A reflection on {topic} and {a.lower()}.')
+  desc=(f'{t}। {topic} के विषय पर एक चिंतन।' if language=='Hindi' else f'{t}. Explore {a.lower()} and {topic.lower()} in this video.')
   out.append({'title':t,'description':desc})
   if len(out)==len(names): return out
  raise ValueError('Unique title pool exhausted. Add new topic phrases or import more titles.')

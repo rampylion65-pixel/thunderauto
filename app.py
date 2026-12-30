@@ -4,6 +4,8 @@ from engine import PublishError, meta_result, reel_status, validate_upload_url, 
 from smart import TitleHistory
 from smart_reschedule import plan_overdue, fingerprint
 from dispatch import due_tasks, claim_profile
+from engagement import CATEGORIES as ENGAGEMENT_CATEGORIES
+from engagement_runtime import Engagement, migrate as migrate_engagement, queue_new, queue_existing, due_comment_tasks, YOUTUBE_COMMENT_SCOPE
 from psycopg.types.json import Jsonb
 from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request as GoogleRequest
@@ -94,6 +96,8 @@ with db() as c:
  c.execute("CREATE TABLE IF NOT EXISTS thunder_topic_titles(topic_id TEXT REFERENCES thunder_topics(id),key TEXT,title TEXT NOT NULL,description TEXT NOT NULL,hashtags TEXT NOT NULL,keywords TEXT NOT NULL,PRIMARY KEY(topic_id,key))")
  for name,tags,keys in [('Lord Buddha','#LordBuddha #Buddhism #Mindfulness #Shorts','Buddha, mindfulness, wisdom, compassion'),('Lord Hanuman','#LordHanuman #HanumanJi #Bajrangbali #Shorts','Hanuman Ji, devotion, Ram Bhakti, courage')]:
   c.execute('INSERT INTO thunder_topics VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING',(norm(name),name,tags,keys))
+ for slug,(name,subject,keywords) in ENGAGEMENT_CATEGORIES.items():
+  c.execute('INSERT INTO thunder_topics VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING',(norm(name),name,'#'+slug+' #Shorts',', '.join(keywords)[:1000]))
 
 # Additive migrations only. Do not reset the external database.
 with db() as c:
@@ -110,6 +114,9 @@ with db() as c:
  c.execute('LOCK TABLE thunder_title_memory IN EXCLUSIVE MODE')
  for row in c.execute('SELECT DISTINCT title FROM thunder_jobs').fetchall():
   if row['title'] and norm(row['title']): c.execute('INSERT INTO thunder_title_memory VALUES(%s) ON CONFLICT DO NOTHING',(norm(row['title']),))
+
+with db() as c:
+ migrate_engagement(c)
 
 def notice(c,profile,kind,message):
  c.execute('INSERT INTO thunder_notifications(profile_id,kind,message) VALUES(%s,%s,%s)',(profile,kind,message[:600]))
@@ -196,7 +203,7 @@ def facebook_connect():
  session['fb_state']=state; session['fb_profile']=ident
  args={'client_id':os.environ['META_APP_ID'],'redirect_uri':os.environ['META_REDIRECT_URI'],'state':state,'response_type':'code'}
  if os.getenv('META_CONFIG_ID'): args['config_id']=os.environ['META_CONFIG_ID']
- else: args['scope']='pages_show_list,pages_manage_posts,pages_read_engagement'
+ else: args['scope']='pages_show_list,pages_manage_posts,pages_read_engagement,pages_manage_engagement'
  return redirect('https://www.facebook.com/'+os.getenv('META_GRAPH_VERSION','v24.0')+'/dialog/oauth?'+urlencode(args))
 
 @app.get('/oauth/facebook/callback')
@@ -369,7 +376,7 @@ def create_profile():
 def cipher():
  return Fernet(base64.urlsafe_b64encode(hashlib.sha256(app.secret_key.encode()).digest()))
 def flow(state=None):
- return Flow.from_client_config({'web':{'client_id':os.environ['YOUTUBE_CLIENT_ID'],'client_secret':os.environ['YOUTUBE_CLIENT_SECRET'],'auth_uri':'https://accounts.google.com/o/oauth2/auth','token_uri':'https://oauth2.googleapis.com/token'}}, scopes=['https://www.googleapis.com/auth/youtube.upload'],state=state,redirect_uri=os.environ['YOUTUBE_REDIRECT_URI'])
+ return Flow.from_client_config({'web':{'client_id':os.environ['YOUTUBE_CLIENT_ID'],'client_secret':os.environ['YOUTUBE_CLIENT_SECRET'],'auth_uri':'https://accounts.google.com/o/oauth2/auth','token_uri':'https://oauth2.googleapis.com/token'}}, scopes=['https://www.googleapis.com/auth/youtube.upload',YOUTUBE_COMMENT_SCOPE],state=state,redirect_uri=os.environ['YOUTUBE_REDIRECT_URI'])
 @app.get('/oauth/youtube')
 def youtube_connect():
  session['oauth_profile']=profile_id(); f=flow(); url,state=f.authorization_url(access_type='offline',prompt='consent'); session['oauth_state']=state; session['oauth_verifier']=f.code_verifier; return redirect(url)
@@ -439,6 +446,7 @@ def run_platform(platform,profile=None,due_id=None):
   if platform=='YouTube': result=process_job(profile=profile,due_id=due_id)
   elif platform=='Facebook': result=process_facebook(profile=profile,due_id=due_id)
   elif platform=='Verify': result='checked_'+str(verify_facebook(profile=profile))
+  elif platform=='Comment': result=engagement.process(profile,due_id)
   else: raise ValueError('Unknown platform')
  except Exception as e:
   app.logger.warning('Scheduler %s: %s',platform,type(e).__name__); result='scheduler_error'
@@ -458,6 +466,9 @@ def dispatch_start():
   stale=c.execute("UPDATE thunder_jobs SET status='Needs review',error='Interrupted upload: inspect destination before rescheduling' WHERE status='Uploading' AND started_at < now()-interval '30 minutes' RETURNING *").fetchall()
   for r in stale: notice(c,r['profile_id'],'error','Interrupted upload — '+r['title'])
   tasks=due_tasks(c,now)
+  comments=due_comment_tasks(c)
+  # Preserve upload priority while allowing quick comment tasks to make progress.
+  tasks=tasks[:2]+comments+tasks[2:]
   lease=secrets.token_urlsafe(24) if tasks else None
   c.execute("UPDATE thunder_dispatch SET lease=%s,expires=now()+interval '15 minutes',tasks=%s WHERE id=1",(lease,Jsonb(tasks)))
   c.execute("INSERT INTO thunder_health VALUES('Dispatch',now(),%s) ON CONFLICT(platform) DO UPDATE SET last_run=now(),result=EXCLUDED.result",('queued_'+str(len(tasks)),))
@@ -500,12 +511,12 @@ def scheduler_run():
  # Do not run a legacy global tick while a coordinated batch is active.
  with db() as c:
   if c.execute("SELECT 1 FROM thunder_dispatch WHERE id=1 AND lease IS NOT NULL AND expires>now()").fetchone(): return {'platform':platform,'result':'dispatch_busy'}
- if platform not in (None,'YouTube','Facebook','Verify'): abort(400)
+ if platform not in (None,'YouTube','Facebook','Verify','Comment'): abort(400)
  if not platform:
   # Legacy callers still work: choose the least recently triggered platform.
   with db() as c:
    health={r['platform']:r['last_run'] for r in c.execute('SELECT * FROM thunder_health').fetchall()}
-  platform=min(('Facebook','YouTube','Verify'),key=lambda name:health.get(name) or datetime.min.replace(tzinfo=timezone.utc))
+  platform=min(('Facebook','YouTube','Verify','Comment'),key=lambda name:health.get(name) or datetime.min.replace(tzinfo=timezone.utc))
  result=run_platform(platform)
  return {'platform':platform,'result':result}, 502 if result=='scheduler_error' else 200
 
@@ -545,7 +556,8 @@ def home():
   health=c.execute("SELECT platform,last_run,result FROM thunder_profile_health WHERE profile_id=%s UNION ALL SELECT platform,last_run,result FROM thunder_health WHERE platform='Dispatch' ORDER BY platform",(active,)).fetchall()
   account_health={r['platform']:r['reason'] for r in c.execute('SELECT * FROM thunder_account_health WHERE profile_id=%s',(active,)).fetchall()}
   unread=c.execute('SELECT count(*) AS n FROM thunder_notifications WHERE profile_id=%s AND NOT seen',(active,)).fetchone()['n']
- return render_template('index.html',health=health,account_health=account_health,unread=unread,disk_free=shutil.disk_usage(tempfile.gettempdir()).free//1048576,facebook=facebook,rows=rows, connected=connected, profiles=profiles, active=active, counts=overview_counts(rows))
+  engagement_view=engagement.dashboard(c,active)
+ return render_template('index.html',health=health,account_health=account_health,unread=unread,disk_free=shutil.disk_usage(tempfile.gettempdir()).free//1048576,facebook=facebook,rows=rows, connected=connected, profiles=profiles, active=active, counts=overview_counts(rows),engagement=engagement_view)
 @app.post('/smart/preview')
 def smart_preview():
  profile=profile_id()
@@ -555,9 +567,18 @@ def smart_preview():
   with db() as c:
    used={r['key'] for r in c.execute('SELECT key FROM thunder_title_memory').fetchall()}
    used.update(norm(r['title']) for r in c.execute('SELECT title FROM thunder_jobs').fetchall())
+   exclude=json.loads(request.form.get('exclude_titles','[]'))
+   if not isinstance(exclude,list) or len(exclude)>10000 or any(not isinstance(t,str) or len(t)>99 for t in exclude): raise ValueError('Invalid title history')
+   used.update(norm(t) for t in exclude if norm(t))
    extra=[r['phrase'] for r in c.execute('SELECT phrase FROM thunder_knowledge WHERE topic=%s',(norm(topic),)).fetchall()]
    occupied=[datetime.fromisoformat(r['scheduled']).replace(tzinfo=timezone.utc).astimezone(IST) for r in c.execute("SELECT DISTINCT scheduled FROM thunder_jobs WHERE profile_id=%s AND status IN ('Pending','Uploading','Due - API not connected')",(profile,)).fetchall()]
-  dates=schedule(len(names),daily,request.form['start'],occupied=occupied,mode=mode)
+  retained=request.form.get('retained_dates')
+  if retained is None:
+   dates=schedule(len(names),daily,request.form['start'],occupied=occupied,mode=mode)
+  else:
+   dates=json.loads(retained)
+   if not isinstance(dates,list) or len(dates)!=len(names) or any(not isinstance(d,str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}',d) for d in dates): raise ValueError('Invalid retained schedule')
+   for d in dates: datetime.fromisoformat(d)
   content_mode=request.form.get('content_mode','hybrid')
   if content_mode not in ('hybrid','library','internal'): raise ValueError('Invalid content mode')
   with db() as c:
@@ -628,6 +649,7 @@ def smart_upload():
    if not c.execute('SELECT profile_id FROM '+table+' WHERE profile_id=%s',(profile,)).fetchone(): abort(400,platform+' not connected')
   used=TitleHistory({r['key'] for r in c.execute('SELECT key FROM thunder_title_memory').fetchall()})
   occupied={r['scheduled'] for r in c.execute("SELECT scheduled FROM thunder_jobs WHERE profile_id=%s AND status IN ('Pending','Uploading','Due - API not connected')",(profile,)).fetchall()}
+  topic=request.form.get('topic','').strip()[:60]
   for d,item in zip(drafts,items):
    publications=item.get('publications',{})
    if set(publications)!=set(platforms): abort(400,'Platform selection changed; regenerate preview')
@@ -641,7 +663,9 @@ def smart_upload():
     pub=publications[platform]; title=pub['title'].strip(); k=norm(title)
     if not k or len(title)>99 or len(pub['description'])>5000 or used.contains(title) or not c.execute('INSERT INTO thunder_title_memory VALUES(%s) ON CONFLICT DO NOTHING RETURNING key',(k,)).fetchone(): abort(409,'Duplicate, too similar or invalid title; regenerate')
     used.add(title)
-    c.execute('INSERT INTO thunder_jobs(id,title,platform,scheduled,file,status,auto_enabled,kids,description,profile_id) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',(uuid.uuid4().hex,title,platform,utc,d['file'],'Pending',True,kids=='yes',pub['description'],profile))
+    job_id=uuid.uuid4().hex
+    c.execute('INSERT INTO thunder_jobs(id,title,platform,scheduled,file,status,auto_enabled,kids,description,profile_id) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',(job_id,title,platform,utc,d['file'],'Pending',True,kids=='yes',pub['description'],profile))
+    queue_new(c,job_id,profile,platform,kids=='yes',topic,title,pub['description'],d['name'])
    c.execute('UPDATE thunder_drafts SET committed=TRUE WHERE id=%s',(d['id'],))
  return {'ok':True,'url':'/?profile='+profile+'#queue'}
 
@@ -670,6 +694,7 @@ def upload():
     uploaded.append(name)
     client.upload_fileobj(f.stream,bucket(),name,ExtraArgs={'ContentType':'video/mp4'})
     c.execute('INSERT INTO thunder_jobs(id,title,platform,scheduled,file,status,auto_enabled,kids,description,profile_id) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',(ident,proposed,platform,(datetime.strptime(scheduled,'%Y-%m-%dT%H:%M')+timedelta(minutes=i*interval)).strftime('%Y-%m-%dT%H:%M'),name,'Pending',auto,kids=='yes' if kids in ('yes','no') else None,request.form.get('description','')[:5000],profile))
+    queue_new(c,ident,profile,platform,kids=='yes' if kids in ('yes','no') else None,'',proposed,request.form.get('description','')[:5000],f.filename)
  except Exception:
   for name in uploaded:
    try: client.delete_object(Bucket=bucket(),Key=name)
@@ -681,7 +706,7 @@ def delete(ident):
  profile=profile_id()
  with db() as c:
   c.execute('LOCK TABLE thunder_jobs IN EXCLUSIVE MODE')
-  r=c.execute("SELECT file FROM thunder_jobs WHERE id=%s AND profile_id=%s AND status NOT IN ('Uploading','Submitted to Facebook') FOR UPDATE",(ident,profile)).fetchone()
+  r=c.execute("SELECT file FROM thunder_jobs WHERE id=%s AND profile_id=%s AND status NOT IN ('Uploading','Submitted to Facebook') AND comment_state<>'Sending' FOR UPDATE",(ident,profile)).fetchone()
   if r:
    c.execute('DELETE FROM thunder_jobs WHERE id=%s',(ident,))
    if r['file'].startswith('videos/') and not c.execute('SELECT 1 FROM thunder_jobs WHERE file=%s AND NOT file_cleaned',(r['file'],)).fetchone():
@@ -768,6 +793,7 @@ def smart_reschedule_apply():
   for e in plan['moves']:
    if e['facebook_id']: notice(c,profile,'info','Verified failed Facebook Reel '+e['facebook_id']+' rescheduled')
    c.execute("""UPDATE thunder_jobs SET scheduled=%s,status='Pending',auto_enabled=TRUE,error=NULL,started_at=NULL,checked_at=NULL,facebook_id=NULL,publish_stage=NULL WHERE id=%s AND profile_id=%s""",(e['scheduled'],e['id'],profile))
+  if plan['moves']: queue_existing(c,profile)
   if plan['moves'] or plan['holds']:
    notice(c,profile,'info',f"Smart reschedule: {len(plan['moves'])} jobs moved, {len(plan['holds'])} paused for review")
  flash(f"Smart reschedule: {len(plan['moves'])} videos moved; {len(plan['holds'])} paused for review.")
@@ -804,6 +830,7 @@ def reschedule():
     history.add(title); c.execute('INSERT INTO thunder_title_memory VALUES(%s)',(norm(title),))
    if r['facebook_id']: notice(c,profile,'info','Confirmed failed Facebook Reel '+r['facebook_id']+' rescheduled')
    c.execute("UPDATE thunder_jobs SET scheduled=%s,title=%s,status='Pending',auto_enabled=TRUE,kids=COALESCE(kids,%s),error=NULL,started_at=NULL,checked_at=NULL,facebook_id=NULL,publish_stage=NULL WHERE id=%s",(slot,title,request.form.get('kids')=='yes',r['id']))
+  queue_existing(c,profile)
   notice(c,profile,'info',f'Rescheduled {len(rows)} failed jobs')
  flash(f'{len(rows)} videos rescheduled.'); return back(profile,'failed')
 @app.post('/cleanup')
@@ -812,7 +839,7 @@ def cleanup():
  if mode not in ('files','history'): abort(400)
  with db() as c:
   c.execute('LOCK TABLE thunder_jobs IN EXCLUSIVE MODE')
-  rows=c.execute("SELECT * FROM thunder_jobs WHERE profile_id=%s AND status IN ('Uploaded public','Published') AND (youtube_id IS NOT NULL OR facebook_id IS NOT NULL) FOR UPDATE",(ident,)).fetchall()
+  rows=c.execute("SELECT * FROM thunder_jobs WHERE profile_id=%s AND status IN ('Uploaded public','Published') AND (youtube_id IS NOT NULL OR facebook_id IS NOT NULL) AND comment_state NOT IN ('Sending','Queued','Retry') FOR UPDATE",(ident,)).fetchall()
   for r in rows:
    if not r['file_cleaned'] and r['file'].startswith('videos/') and not c.execute('SELECT 1 FROM thunder_jobs WHERE file=%s AND id<>%s AND NOT file_cleaned',(r['file'],r['id'])).fetchone():
     storage().delete_object(Bucket=bucket(),Key=r['file'])
@@ -824,5 +851,7 @@ def cleanup():
 def friendly_error(error):
  if request.path.startswith(('/smart/','/topics/','/scheduler/')): return {'error':error.description},error.code
  return render_template('error.html',message=error.description,profile=request.values.get('profile','default')),error.code
+
+engagement=Engagement(app,db,profile_id,back,cipher,graph,safe_error,notice)
 
 if __name__=='__main__': app.run(port=int(os.getenv('PORT','5000')))

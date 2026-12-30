@@ -5,7 +5,7 @@ const CONCURRENCY = 2;
 async function post(env,path,data,timeout=420000){
   if(!env.SCHEDULER_TOKEN) throw Error('Missing SCHEDULER_TOKEN Worker secret');
   const response=await fetch(BASE+path,{
-    method:'POST',redirect:'error',
+    method:'POST',redirect:'manual',
     headers:{Authorization:'Bearer '+env.SCHEDULER_TOKEN,'Content-Type':'application/json'},
     body:JSON.stringify(data||{}),signal:AbortSignal.timeout(timeout)
   });

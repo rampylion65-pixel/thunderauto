@@ -14,3 +14,12 @@
  .bulk-preview-table td[data-label]::before{content:attr(data-label);display:block;color:var(--muted);font-size:11px;font-weight:650;margin-bottom:2px}
  .bulk-preview-table td[data-label="New schedule (IST)"]{color:var(--accent);font-weight:700}
 }
+/* V16 engagement: match existing workspace styles. */
+#comments .comment-text{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
+#comments .comment-actions{display:flex;flex-direction:column;align-items:flex-end;gap:6px;flex-shrink:0}
+#comments .comment-actions form{margin:0}
+#comments .comment-preview{overflow-wrap:anywhere;font-weight:600}
+#comments .comment-filter{margin-bottom:12px}
+#comments .formgrid textarea,#comments textarea{width:100%}
+#comments .comment-row{align-items:flex-start}
+@media(max-width:720px){#comments .comment-actions{align-items:flex-start}#comments .comment-row{flex-wrap:wrap}}
