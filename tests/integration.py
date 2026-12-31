@@ -202,6 +202,36 @@ try:
  counts=a.overview_counts([{'status':status} for status in ('Pending','Published','Submitted to Facebook','Uploading','Needs review','Uploaded private','New status')])
  assert sum(counts.values())==7 and all(v==1 for v in counts.values()),counts
  assert client.get('/?profile=dispatch-a',headers=auth).status_code==200
+ # V16.1 separate Meta authorization: existing publish token must not change.
+ from urllib.parse import urlparse, parse_qs
+ from comment_auth_policy import FB_COMMENT_SCOPES
+ with patch.dict(os.environ,{'META_APP_ID':'app-id','META_APP_SECRET':'test-secret',
+                              'META_REDIRECT_URI':'https://example.test/oauth/facebook/callback',
+                              'META_CONFIG_ID':'','META_COMMENT_CONFIG_ID':''}):
+  original=client.get('/oauth/facebook?profile=default',headers=auth)
+  assert original.status_code==302
+  args=parse_qs(urlparse(original.location).query)
+  assert args['scope']==['pages_show_list,pages_manage_posts,pages_read_engagement']
+  with a.db() as c:
+   old_posting=c.execute("SELECT token FROM thunder_facebook WHERE profile_id='default'").fetchone()['token']
+  start=client.post('/engagement/authorize',headers=auth,data={'csrf':csrf,'profile':'default','platform':'Facebook'})
+  assert start.status_code==302
+  comment_args=parse_qs(urlparse(start.location).query)
+  assert tuple(comment_args['scope'][0].split(','))==FB_COMMENT_SCOPES
+  assert args['state']!=comment_args['state']
+  with patch.object(a.comment_authorization,'facebook_grant',return_value=('123','Test Page','separate-mock-token')):
+   callback=client.get('/oauth/facebook/callback',headers=auth,query_string={'state':comment_args['state'][0],'code':'mock-code'})
+  assert callback.status_code==302
+  with a.db() as c:
+   assert c.execute("SELECT token FROM thunder_facebook WHERE profile_id='default'").fetchone()['token']==old_posting
+   grant=c.execute("SELECT token,identity_id FROM thunder_comment_connections WHERE profile_id='default' AND platform='Facebook'").fetchone()
+   assert grant['identity_id']=='123'
+   assert a.cipher().decrypt(grant['token'].encode())==b'separate-mock-token'
+  assert client.get('/oauth/facebook/callback',headers=auth,query_string={'state':comment_args['state'][0],'code':'mock-code'}).status_code==400
+  assert client.post('/engagement/disconnect',headers=auth,data={'csrf':csrf,'profile':'default','platform':'Facebook'}).status_code==302
+  with a.db() as c:
+   assert c.execute("SELECT token FROM thunder_facebook WHERE profile_id='default'").fetchone()['token']==old_posting
+   assert not c.execute("SELECT 1 FROM thunder_comment_connections WHERE profile_id='default'").fetchone()
  # V16 comment opt-in: actual PostgreSQL mutations, mocked provider writes.
  from engagement_runtime import queue_new, due_comment_tasks, NotSent
  from engagement import comment_key
@@ -221,6 +251,8 @@ try:
   assert state=={'comment-pending':'Queued','comment-old-public':'Off','comment-kids':'Off','comment-fb-submitted':'Queued','comment-other-pending':'Off'},state
   assert not any(t['profile']=='comment-demo' for t in due_comment_tasks(c))
   c.execute("UPDATE thunder_jobs SET status='Uploaded public',youtube_id='ABCdef12_-3' WHERE id='comment-pending'")
+  assert not any(t['job']=='comment-pending' for t in due_comment_tasks(c)), 'No comment auth: must wait'
+  c.execute("INSERT INTO thunder_comment_connections(profile_id,platform,identity_id,identity_name,token) VALUES('comment-demo','YouTube','channel-demo','Ocean Demo','mock-comment-token'),('comment-other','YouTube','channel-other','Gadget Demo','mock-comment-token')")
   assert any(t['job']=='comment-pending' for t in due_comment_tasks(c))
  with patch.object(a.engagement,'prepare',return_value=lambda:'mock-comment-1') as prepare:
   assert a.engagement.process('comment-demo','comment-pending')=='comment_posted'

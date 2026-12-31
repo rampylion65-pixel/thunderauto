@@ -82,7 +82,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertIn("j.status='Published'",c.calls[0][0])
     def sequence(self,current):
         return [Cursor([job()]),Cursor([{'ok':True}]),Cursor(),Cursor([{'key':'k'}]),
-                Cursor([{'token':'fake'}]),Cursor(),Cursor([current]),Cursor()]
+                Cursor([{'token':'fake','identity_id':'channel'}]),Cursor(),Cursor([current]),Cursor()]
     def test_one_confirmed_send(self):
         c=ScriptDB(self.sequence(job(comment_state='Sending'))); w=worker(c)
         send=Mock(return_value='comment123'); w.prepare=Mock(return_value=send)
@@ -91,6 +91,8 @@ class RuntimeTests(unittest.TestCase):
         self.assertIn('https://whyfasty.com/ocean?market=US',w.prepare.call_args.args[4])
         self.assertEqual(c.calls[-1][1][0:2],('Posted','comment123'))
         self.assertFalse(c.responses)
+        self.assertIn('cc.identity_id=%s',c.calls[-2][0])
+        self.assertEqual(c.calls[-2][1],('job','channel'))
     def test_disabled_during_preflight_no_write(self):
         c=ScriptDB(self.sequence(job(comment_state='Sending',enabled=False)));w=worker(c)
         send=Mock(return_value='comment123');w.prepare=Mock(return_value=send)

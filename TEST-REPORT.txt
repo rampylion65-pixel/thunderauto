@@ -1,18 +1,36 @@
-ThunderAuto V16.0 — verification
-================================
-32 offline unittest cases passed (15 original and 17 added).
-* Original dispatch, engine, title history and reschedule tests.
-* Category recognition, market links, distinct comment templates and URL validation.
-* Simulated PostgreSQL statements and worker state transitions; public-only,
-  no reschedule, no repeated submission after timeout, preflight wait and pause.
-* Mocked YouTube/Facebook comment payloads, ownership and audience preflight.
-* Python compilation, real Jinja rendering with sample/empty states, rendered
-  JavaScript and static JavaScript syntax checks passed.
-* Added disposable PostgreSQL integration cases to tests/integration.py.
-  These could not be executed in the scratch environment (no PostgreSQL server
-  or full Flask/Google/psycopg dependencies); run there only with a test DB URL.
-* No real accounts, API tokens, social comments, production data or services
-  were accessed or changed. Live credentials and permission checks require
-  the administrator's one-comment test after deploying/reconnecting.
-* WhyFasty category URLs follow the supplied source's routes and marketplace
-  query scheme; live external route availability was not confirmed.
+ThunderAuto V16.1 — 2027 Edition verification
+==============================================
+39 offline unittest cases passed.
+- V15.2 original Facebook connect/select/test/disconnect, YouTube flow/connect,
+  Facebook publish/verify and YouTube publish functions verified identical
+  via Python AST comparison against the user's uploaded working baseline.
+- Normal OAuth callbacks differ only by an early separate comment-state branch.
+  Their original callback bodies match the V15.2 baseline.
+- Dispatch selector, scheduler Worker, scheduler workflow, dispatch script,
+  render.yaml, requirements, engine and smart-reschedule modules match V15.2
+  byte for byte. Comment tasks are appended after existing dispatch work.
+- Separate OAuth state/expiry, scopes/config selection, permission and Page
+  MODERATE checks, channel identity, publish-token write isolation, and
+  isolated comment grant gating tested.
+- Existing title, category, URL, unique comment and worker tests passed;
+  simulated send/timeout/wait/paused-account cases passed.
+- Python compilation and real Jinja rendering with sample/empty dashboard
+  contexts and the Facebook Page-selection form passed. Node syntax checks
+  of rendered and static JavaScript passed.
+- The headless browser executable is missing in this environment, so visual
+  screenshots and interactive browser checks could not be completed.
+- Disposable PostgreSQL integration cases were updated to cover separate
+  OAuth callback state and grants, publish-token preservation, missing-grant
+  queue gating, and the existing migration/publishing/scheduler cases.
+  These integration tests have NOT been executed here (no PostgreSQL server
+  or full production Flask/Google/psycopg dependencies).
+- No real social accounts, API tokens, live comments, production database,
+  private storage or deployment were accessed or changed. Meta/Google
+  permission availability and actual comment delivery require the owner's
+  deliberate one-comment test after deployment.
+- WhyFasty routes follow previously supplied category routes and marketplace
+  query format; external live route availability not verified here.
+
+IMPORTANT: Remove ONLY the experimental META_CONFIG_ID from Render if you
+added it in the V16 troubleshooting session. Do not replace existing secrets,
+clear the database, or disconnect publishing accounts. See README.txt.

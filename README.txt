@@ -1,4 +1,4 @@
-THUNDERAUTO V16.0 — Deployment and Recovery Guide
+THUNDERAUTO V16.1 — 2027 Edition | Deployment and Recovery Guide
 ===============================================
 IMPORTANT: This is an upgrade of the uploaded V15.2 application, not a new
 database. Back up your PostgreSQL database and old GitHub code before deploying.
@@ -6,28 +6,59 @@ Do NOT delete your old Render service or disconnect existing social accounts
 until you have verified the upgraded service. No real social posts were made
 during testing. The following steps are for your own authorized channels/Pages.
 
-NEW IN V16.0 — UNIQUE TITLES & OPT-IN AUTO COMMENTS
+NEW IN V16.1 — 2027 THEME, UNIQUE TITLES & SEPARATE COMMENT ACCESS
 ----------------------------------------------------
 1) Back up the existing GitHub repository and PostgreSQL database. Extract this
-   full ZIP, replace the existing app source (including new engagement.py,
-   engagement_runtime.py, templates/engagement.html, static/engagement.js),
+   full ZIP, copy the contents of thunderauto-main into the existing Git repo
+   (including hidden .github files, comment_auth.py, comment_auth_policy.py,
+   engagement.py, engagement_runtime.py, templates and static assets),
    commit and push to your existing Render-connected GitHub repository. Retain
    the same Render service, environment variables, APP_SECRET_KEY, PostgreSQL
    database, R2 bucket, existing scheduler worker and scheduler token. Migrations
-   only add new settings, comment memory/test tables and job columns.
+   only add new settings, comment memory/test/authorization tables and job columns.
 2) After Render deploy succeeds, open the existing ThunderAuto admin page.
    Existing uploads, old published history and scheduled dates remain untouched.
-   Auto Comments is OFF by default. No account is disconnected by this upgrade.
-3) In Google Auth Platform > Data Access, add
-      https://www.googleapis.com/auth/youtube.force-ssl
-   alongside youtube.upload. On Meta, grant pages_manage_engagement alongside
-   the existing permissions; if using META_CONFIG_ID (Facebook Login for Business),
-   add this permission to that configuration. App Review/verification may apply.
-   Reconnect each intended channel and Page from ThunderAuto Accounts to obtain
-   a token with the new grants. Do not delete existing profiles or reset tokens
-   by changing APP_SECRET_KEY. Old tokens can continue video publishing but
-   may be unable to comment until reauthorized.
+   Auto Comments is OFF on new profiles. Existing opt-in settings are retained,
+   but comment processing waits for the separate grant. No account is disconnected.
+3) IMPORTANT FOR THE EXISTING happyworkers.autos DEPLOYMENT:
+   The V15.2 ordinary Connect buttons, provider scopes, redirects, account
+   selection and publishing credential storage are restored. If you added the
+   experimental META_CONFIG_ID=1537787794873131 to Render while diagnosing V16,
+   remove ONLY that environment variable to restore your original scope-based
+   connection. Keep every other existing environment value. Do not change
+   APP_SECRET_KEY or ADMIN_PASSWORD, and do not reset the database.
+
+   Comment authorization is optional and separate. Do not change the original
+   Connect buttons to grant it. For Facebook, ensure pages_manage_engagement
+   and its required dependencies are available to the Meta app. The logged-in
+   user needs the Page MODERATE task. Standard access may be limited to app
+   roles; obtain App Review/Advanced Access where required by Meta. If Meta
+   requests pages_read_user_content as a dependency, add it in the app's use
+   cases only if that permission is available and appropriate. If unavailable,
+   do not bypass Meta's permission checks. Posting remains independent.
+
+   Auto Comments > Authorize Facebook comments requests the matching connected
+   Page and verifies the grant. By default this uses scope-based login; an
+   optional valid Facebook Login for Business USER-access-token configuration
+   specifically for comments can be set as META_COMMENT_CONFIG_ID in Render.
+   Do not reuse the failed experimental ID automatically or choose pixels,
+   ad accounts, Instagram or unrelated assets. The original META_CONFIG_ID
+   (if legitimate and previously used) is only for regular publishing login.
+
+   For YouTube, enable the required youtube.force-ssl scope in Google Auth
+   Platform > Data Access as appropriate, keeping the existing youtube.upload
+   scope. Auto Comments > Authorize YouTube comments asks for the additional
+   scope using a separate credential. Choose the intended channel; the
+   authorized identity is shown in the dashboard. Automatic comments verify
+   that the video belongs to that channel before submission.
+
+   Both optional flows use the existing registered redirect URIs. A new
+   thunder_comment_connections table stores the comment authorization encrypted.
+   It never overwrites publishing tokens. The local Remove comment access
+   button removes only that grant, without revoking the app globally.
+   An authorization error or lack of provider access stops comments only.
 4) Go to Auto Comments. Select the target profile via the existing sidebar.
+   Authorize comment access for the desired platform using the new button.
    Choose YouTube or Facebook, give a direct public video URL, type a relevant
    manual test comment, confirm and Send test comment. A successful API response
    records a real comment ID. Use an owned test video for the most reliable
@@ -62,6 +93,7 @@ NEW IN V16.0 — UNIQUE TITLES & OPT-IN AUTO COMMENTS
    runs out. This is not a video-content or live-trend analysis service.
 9) The existing V15.2 dispatch worker and GitHub backup transport generic task
    objects and can process the additional Comment task without a worker change.
+   Upload and verification tasks retain their original order; comments follow.
    Review Comment status and actual comment ID before enabling all profiles.
 
 Testing: run PYTHONPATH=. python -m unittest discover -s tests -p 'test_*.py'
@@ -114,7 +146,8 @@ SET UP THE PRIMARY CLOUDFLARE 1-MINUTE CRON (after deploying V15.2)
 
 Existing video upload grants remain usable if the original database,
 APP_SECRET_KEY, R2 and OAuth credentials are unchanged and tokens remain valid.
-V16 comment permissions require reauthorization of accounts lacking those grants.
+V16.1 comment permissions require the separate Comment Access grant. Regular
+  publishing is not reauthorized or disconnected.
 Create a distinct profile for every Facebook Page/YouTube channel you intend to
 manage and make sure it is connected. Only connected, eligible work is dispatched.
 

@@ -23,3 +23,91 @@
 #comments .formgrid textarea,#comments textarea{width:100%}
 #comments .comment-row{align-items:flex-start}
 @media(max-width:720px){#comments .comment-actions{align-items:flex-start}#comments .comment-row{flex-wrap:wrap}}
+
+/* 2027 Edition — a brighter, cleaner operations console, with an accessible
+   dark default and a complete light palette. No changes to form behaviour. */
+:root {
+  --bg:#edf2f8; --surface:#ffffff; --ink:#17253d; --muted:#53647c;
+  --line:#d8e2ef; --accent:#245ac4; --accent2:#e6eeff;
+  --warn:#92550c; --bad:#b72f4e; --shadow:0 8px 28px #233a6410;
+  --nav:#14223a; --navtext:#bbcce5; --primary-ink:#fff; --nav-accent:#69e1ff;
+  --hero-start:#172b47; --hero-end:#303c70;
+}
+:root[data-theme=dark] {
+  --bg:#0a1323; --surface:#111e32; --ink:#e9f0fc; --muted:#a7b9d1;
+  --line:#2b3b56; --accent:#66d6f5; --accent2:#213d56;
+  --warn:#f0bf70; --bad:#ff9bad; --shadow:0 8px 30px #00000020;
+  --nav:#0d182a; --navtext:#a9bcda; --primary-ink:#0a2033; --nav-accent:#78e1ff;
+  --hero-start:#1b3556; --hero-end:#293357;
+}
+html { color-scheme:light; }
+html[data-theme=dark] { color-scheme:dark; }
+body { font:14px/1.55 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; }
+.layout { grid-template-columns:256px minmax(0,1fr); }
+aside { border-right:1px solid #89b7f21c; padding:26px 16px; gap:23px; }
+.brand { gap:11px; letter-spacing:-.6px; font-size:21px; }
+.brand .mark { width:43px;height:43px;background:transparent;flex:0 0 43px; }
+.brand-text { display:flex;flex-direction:column;line-height:1.12; }
+.brand-text small { color:var(--nav-accent);font-size:10px;letter-spacing:2.2px;font-weight:750;margin-top:6px; }
+.workspace { background:#99bbff0c;border:1px solid #afceff24;padding:13px; }
+.workspace select { background:#1b2d48;border-color:#4a6386;color:#f0f6ff; }
+.nav { gap:4px; }
+.nav a { padding:10px 13px;min-height:43px;font-size:14px; }
+.nav a.active { background:#6aa5fd21;box-shadow:inset 3px 0 var(--nav-accent); }
+.nav a.active .ico { color:var(--nav-accent); }
+.sidebar-bottom { color:#a9bcda;border-top:1px solid #a7c7ff23;padding-top:14px; }
+main { max-width:1660px;padding:30px clamp(20px,3vw,48px) 36px; }
+.topbar { margin-bottom:22px; }
+.topbar h1 { font-size:28px;font-weight:740;letter-spacing:-.85px; }
+.topbar p { font-size:13px; }
+button { color:var(--primary-ink);border-radius:9px;min-height:38px; }
+button.secondary,.linkbutton,.iconbtn { color:var(--ink); }
+button:focus-visible,a:focus-visible,summary:focus-visible { outline:3px solid var(--accent);outline-offset:3px; }
+.hero { background:linear-gradient(117deg,var(--hero-start),var(--hero-end));padding:30px 32px;border:1px solid #88aef130;min-height:182px;gap:24px;border-radius:18px; }
+.hero:after { width:260px;height:260px;right:-125px;bottom:-170px;border:1px solid #93e0ff35;box-shadow:0 0 0 24px #a3cdff08,0 0 0 48px #a3cdff06; }
+.hero h2 { font-size:clamp(23px,2.7vw,32px);font-weight:740;letter-spacing:-.9px;margin-bottom:6px; }
+.hero p { color:#c7d8ef;font-size:14px; }
+.hero-links { display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:20px; }
+.hero button { background:#7ae0f8;color:#152c48;border-color:transparent; }
+.hero-secondary { color:#fff;border:1px solid #bed4fc6b;padding:10px 14px;border-radius:9px;font-weight:650; }
+.hero-secondary:hover { color:#fff;background:#fff1;text-decoration:none; }
+.hero-status { flex:0 0 auto;display:grid;gap:18px;min-width:174px;padding:18px 22px;border-radius:12px;background:#070f2438;border:1px solid #c0dcff29;z-index:1; }
+.hero-status small { color:#c5d6ec;font-size:11px;display:block; }
+.hero-status strong { display:block;color:#fff;font-size:26px;font-weight:730;letter-spacing:-.5px; }
+.hero-status .hero-mode { font-size:17px;color:#90e3f9; }
+.stats { gap:12px; }
+.stat,section,.panel { border-radius:13px;box-shadow:var(--shadow); }
+.stat { min-height:114px;position:relative;padding:16px 18px; }
+.stat strong { font-size:32px; font-weight:740; font-variant-numeric:tabular-nums; }
+.stat small { font-weight:620; }
+.stat a { font-weight:620; }
+section h2 { font-weight:720;letter-spacing:-.3px; }
+section .row.between>h2 { margin-bottom:6px; }
+section h3 { font-weight:690; }
+section p { overflow-wrap:anywhere; }
+.account { border-radius:11px;padding:17px; }
+.account .row h3 { margin:0; }
+.listrow { gap:13px; }
+.label { font-weight:670;letter-spacing:.05px; }
+.platform.youtube { color:#c62c45; }
+.platform.facebook { color:#225fbd; }
+:root[data-theme=dark] .platform.youtube { color:#ff9bac; }
+:root[data-theme=dark] .platform.facebook { color:#93bcff; }
+.label.neutral { background:var(--accent2);color:var(--accent); }
+td,th { font-variant-numeric:tabular-nums; }
+th { background:var(--bg); }
+td:first-child { min-width:180px; }
+input[type=radio] { accent-color:var(--accent); }
+.toast { background:var(--nav);color:#fff; }
+.toast p { color:#c7d8ef; }
+#comments .comment-auth-panel { border-color:color-mix(in srgb,var(--accent) 38%,var(--line)); }
+#comments .access-card { display:flex;flex-direction:column;gap:8px;min-height:170px; }
+#comments .access-card h3 { margin-top:6px;overflow-wrap:anywhere; }
+#comments .access-card p { margin:0; }
+#comments .access-actions { margin-top:auto; }
+#comments .access-actions button { margin:0; }
+#comments .access-actions form { display:inline-flex; }
+#comments .access-card small { overflow-wrap:anywhere; }
+@media(max-width:1100px){.layout{grid-template-columns:205px minmax(0,1fr)}aside{padding:20px 12px}.brand{font-size:18px}.brand-text small{letter-spacing:1.6px}.nav a{font-size:13px}}
+@media(max-width:720px){.layout{display:block}aside{padding:13px;gap:12px;position:relative;height:auto}.brand{font-size:18px}.brand .mark{width:38px;height:38px;flex-basis:38px}.brand .mark img{width:38px;height:38px}.workspace{max-width:min(160px,44vw);padding:4px}.nav a{min-height:38px;font-size:12px}.hero{padding:21px;min-height:0;gap:17px}.hero-status{width:100%;display:grid;grid-template-columns:1fr 1fr;gap:12px;padding:13px}.hero-status strong{font-size:21px}.hero-status .hero-mode{font-size:16px}.hero-links{margin-top:14px}.stats{gap:9px}.stat{min-height:96px;padding:13px}.stat strong{font-size:26px}main{padding:19px 12px}.topbar h1{font-size:24px}.topbar p{font-size:12px}.access-card{min-height:0!important}.account{padding:14px}}
+@media(max-width:370px){.brand{font-size:16px}.brand-text small{letter-spacing:1px}.brand .mark{display:none}.topbar{align-items:flex-start}.topbar h1{font-size:22px}.top-actions{gap:4px}.iconbtn{width:36px;height:36px}.hero-links{align-items:stretch}.hero-links>*{width:100%;text-align:center}}

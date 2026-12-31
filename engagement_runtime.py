@@ -11,15 +11,22 @@ from googleapiclient.errors import HttpError
 from engagement import (CATEGORIES, MARKETS, PLATFORMS, detect_category, select_category,
                         category_url, reserve_comment, parse_video_url, eligible_job)
 
-YOUTUBE_COMMENT_SCOPE='https://www.googleapis.com/auth/youtube.force-ssl'
+from comment_auth_policy import YT_COMMENT_SCOPE as YOUTUBE_COMMENT_SCOPE
 PUBLIC_SQL="""((j.platform='YouTube' AND j.status='Uploaded public' AND j.youtube_id IS NOT NULL AND j.kids IS NOT TRUE)
  OR (j.platform='Facebook' AND j.status='Published' AND j.facebook_id IS NOT NULL))"""
-CONNECTED_SQL="""((j.platform='YouTube' AND EXISTS(SELECT 1 FROM thunder_connections t WHERE t.profile_id=j.profile_id))
- OR (j.platform='Facebook' AND EXISTS(SELECT 1 FROM thunder_facebook t WHERE t.profile_id=j.profile_id)))"""
+CONNECTED_SQL="""((j.platform='YouTube' AND EXISTS(SELECT 1 FROM thunder_connections t JOIN thunder_comment_connections cc
+   ON cc.profile_id=t.profile_id AND cc.platform='YouTube' WHERE t.profile_id=j.profile_id))
+ OR (j.platform='Facebook' AND EXISTS(SELECT 1 FROM thunder_facebook t JOIN thunder_comment_connections cc
+   ON cc.profile_id=t.profile_id AND cc.platform='Facebook' AND cc.identity_id=t.page_id WHERE t.profile_id=j.profile_id)))"""
 READY_SQL="""j.comment_state IN ('Queued','Retry') AND s.enabled AND
  (j.comment_next_at IS NULL OR j.comment_next_at<=now()) AND """+PUBLIC_SQL+' AND '+CONNECTED_SQL
 
 def migrate(c):
+    c.execute("""CREATE TABLE IF NOT EXISTS thunder_comment_connections(
+      profile_id TEXT NOT NULL REFERENCES thunder_profiles(id) ON DELETE CASCADE,
+      platform TEXT NOT NULL CHECK(platform IN ('Facebook','YouTube')),
+      identity_id TEXT NOT NULL, identity_name TEXT NOT NULL, token TEXT NOT NULL,
+      authorized_at TIMESTAMPTZ NOT NULL DEFAULT now(), PRIMARY KEY(profile_id,platform))""")
     c.execute("""CREATE TABLE IF NOT EXISTS thunder_engagement_settings(
       profile_id TEXT PRIMARY KEY REFERENCES thunder_profiles(id) ON DELETE CASCADE,
       enabled BOOLEAN NOT NULL DEFAULT FALSE, category TEXT NOT NULL DEFAULT '',
@@ -106,7 +113,12 @@ class Engagement:
           FROM thunder_comment_tests WHERE profile_id=%s ORDER BY created DESC LIMIT 20""",(profile,)).fetchall()
         queued=c.execute("""SELECT count(*) AS n FROM thunder_jobs WHERE profile_id=%s AND platform IN ('YouTube','Facebook')
           AND (platform!='YouTube' OR kids IS NOT TRUE) AND status IN ('Pending','Due - API not connected','Uploading','Submitted to Facebook')""",(profile,)).fetchone()['n']
-        return dict(settings=settings,counts={r['comment_state']:r['n'] for r in count},rows=rows,tests=tests,
+        access=c.execute("""SELECT cc.platform,cc.identity_id,cc.identity_name,cc.authorized_at
+          FROM thunder_comment_connections cc WHERE cc.profile_id=%s AND
+          ((cc.platform='YouTube' AND EXISTS(SELECT 1 FROM thunder_connections t WHERE t.profile_id=cc.profile_id))
+           OR (cc.platform='Facebook' AND EXISTS(SELECT 1 FROM thunder_facebook f
+             WHERE f.profile_id=cc.profile_id AND f.page_id=cc.identity_id)))""",(profile,)).fetchall()
+        return dict(access={r['platform']:r for r in access},settings=settings,counts={r['comment_state']:r['n'] for r in count},rows=rows,tests=tests,
                     categories=CATEGORIES,markets=MARKETS,eligible=queued)
 
     def save(self):
@@ -169,19 +181,23 @@ class Engagement:
 
     def token(self,c,profile,platform):
         if platform=='YouTube':
-            return c.execute('SELECT token FROM thunder_connections WHERE profile_id=%s',(profile,)).fetchone()
-        return c.execute('SELECT * FROM thunder_facebook WHERE profile_id=%s',(profile,)).fetchone()
+            return c.execute("""SELECT cc.token,cc.identity_id,cc.identity_name FROM thunder_comment_connections cc
+              JOIN thunder_connections t ON t.profile_id=cc.profile_id
+              WHERE cc.profile_id=%s AND cc.platform='YouTube'""",(profile,)).fetchone()
+        return c.execute("""SELECT cc.token,cc.identity_id AS page_id,cc.identity_name FROM thunder_comment_connections cc
+          JOIN thunder_facebook f ON f.profile_id=cc.profile_id AND f.page_id=cc.identity_id
+          WHERE cc.profile_id=%s AND cc.platform='Facebook'""",(profile,)).fetchone()
 
     def youtube_api(self,token,profile):
-        if not token: raise NotSent('Reconnect YouTube with comment permission.')
+        if not token: raise NotSent('Authorize YouTube comments from the Auto Comments tab.')
         creds=Credentials.from_authorized_user_info(json.loads(self.cipher().decrypt(token['token'].encode())))
         if not creds.has_scopes([YOUTUBE_COMMENT_SCOPE]):
-            raise NotSent('Missing YouTube commenting permission. Reconnect this channel and grant access.')
+            raise NotSent('Missing YouTube commenting permission. Authorize comments again.')
         if not creds.valid: creds.refresh(GoogleRequest())
         if not creds.has_scopes([YOUTUBE_COMMENT_SCOPE]):
-            raise NotSent('Missing YouTube commenting permission. Reconnect this channel.')
+            raise NotSent('Missing YouTube commenting permission. Authorize comments again.')
         with self.db() as c:
-            c.execute('UPDATE thunder_connections SET token=%s WHERE profile_id=%s AND token=%s',
+            c.execute("UPDATE thunder_comment_connections SET token=%s WHERE profile_id=%s AND platform='YouTube' AND token=%s",
               (self.cipher().encrypt(creds.to_json().encode()).decode(),profile,token['token']))
         return build('youtube','v3',credentials=creds,cache_discovery=False)
 
@@ -209,7 +225,7 @@ class Engagement:
                 response=api.commentThreads().insert(part='snippet',body={'snippet':{'videoId':target,'topLevelComment':{'snippet':{'textOriginal':text}}}}).execute(num_retries=0)
                 return (response.get('snippet',{}).get('topLevelComment',{}).get('id') or response.get('id'))
             return send
-        if platform!='Facebook' or not token: raise NotSent('Reconnect the selected Facebook Page.')
+        if platform!='Facebook' or not token: raise NotSent('Authorize Facebook comments for the connected Page.')
         access=self.cipher().decrypt(token['token'].encode()).decode()
         page=self.graph('me',token=access,params={'fields':'id'})
         if str(page.get('id'))!=str(token['page_id']):
@@ -224,7 +240,10 @@ class Engagement:
 
     def reason(self,error):
         if isinstance(error,NotSent): return str(error)
-        return self.safe_error(error)[0]
+        msg=self.safe_error(error)[0]
+        if re.match(r'^Meta HTTP (400|403) / code 200(?:\s|:)',msg):
+            return msg.split(':',1)[0]+': Comment permission is missing or the Page/video does not allow comments. Check separate Comment Access and Page moderation.'
+        return msg
 
     def submission_outcome(self,e):
         # A definitive API rejection is safe to mark unsent. Transport failures,
@@ -281,7 +300,10 @@ class Engagement:
             # Recheck enablement, job identity and token mapping after preflight.
             with self.db() as c:
                 current=c.execute("""SELECT j.*,s.enabled FROM thunder_jobs j JOIN thunder_engagement_settings s
-                  ON s.profile_id=j.profile_id WHERE j.id=%s""",(row['id'],)).fetchone()
+                  ON s.profile_id=j.profile_id WHERE j.id=%s AND """+CONNECTED_SQL+"""
+                  AND EXISTS(SELECT 1 FROM thunder_comment_connections cc WHERE cc.profile_id=j.profile_id
+                    AND cc.platform=j.platform AND cc.identity_id=%s)""",
+                  (row['id'],(token or {}).get('identity_id') or (token or {}).get('page_id'))).fetchone()
                 if not current or not current['enabled'] or current['comment_state']!='Sending' or not eligible_job(current) or (current['youtube_id'] if row['platform']=='YouTube' else current['facebook_id'])!=target:
                     send=None
             if send is None: status='Not sent'; reason='Comment was paused or video changed before sending.'
@@ -317,7 +339,7 @@ class Engagement:
             if c.execute("SELECT 1 FROM thunder_jobs WHERE profile_id=%s AND platform=%s AND "+remote_col+"=%s AND comment_state IN ('Queued','Retry','Sending','Posted','Needs review') LIMIT 1",(profile,platform,target)).fetchone():
                 abort(409,'This video already has an automatic comment queued, posted or under review.')
             token=self.token(c,profile,platform)
-            if not token: abort(400,'Connect the selected social account before testing.')
+            if not token: abort(400,'Authorize comment access for the selected account first. Publishing connection stays unchanged.')
             # One confirmed test per video/platform/profile; known-unsent failures may be retried.
             record=c.execute("""INSERT INTO thunder_comment_tests(id,profile_id,platform,target_id,message,status)
               VALUES(%s,%s,%s,%s,%s,'Sending') ON CONFLICT(profile_id,platform,target_id) DO UPDATE

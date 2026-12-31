@@ -5,7 +5,8 @@ from smart import TitleHistory
 from smart_reschedule import plan_overdue, fingerprint
 from dispatch import due_tasks, claim_profile
 from engagement import CATEGORIES as ENGAGEMENT_CATEGORIES
-from engagement_runtime import Engagement, migrate as migrate_engagement, queue_new, queue_existing, due_comment_tasks, YOUTUBE_COMMENT_SCOPE
+from comment_auth import CommentAuthorization
+from engagement_runtime import Engagement, migrate as migrate_engagement, queue_new, queue_existing, due_comment_tasks
 from psycopg.types.json import Jsonb
 from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request as GoogleRequest
@@ -203,11 +204,12 @@ def facebook_connect():
  session['fb_state']=state; session['fb_profile']=ident
  args={'client_id':os.environ['META_APP_ID'],'redirect_uri':os.environ['META_REDIRECT_URI'],'state':state,'response_type':'code'}
  if os.getenv('META_CONFIG_ID'): args['config_id']=os.environ['META_CONFIG_ID']
- else: args['scope']='pages_show_list,pages_manage_posts,pages_read_engagement,pages_manage_engagement'
+ else: args['scope']='pages_show_list,pages_manage_posts,pages_read_engagement'
  return redirect('https://www.facebook.com/'+os.getenv('META_GRAPH_VERSION','v24.0')+'/dialog/oauth?'+urlencode(args))
 
 @app.get('/oauth/facebook/callback')
 def facebook_callback():
+ if comment_authorization.matches('Facebook'): return comment_authorization.callback('Facebook')
  state=session.pop('fb_state',None); ident=session.pop('fb_profile',None)
  if not state or not ident or not secrets.compare_digest(state,request.args.get('state','')): abort(400,'Invalid OAuth state')
  if not request.args.get('code'): abort(400,'Facebook authorization declined')
@@ -376,12 +378,13 @@ def create_profile():
 def cipher():
  return Fernet(base64.urlsafe_b64encode(hashlib.sha256(app.secret_key.encode()).digest()))
 def flow(state=None):
- return Flow.from_client_config({'web':{'client_id':os.environ['YOUTUBE_CLIENT_ID'],'client_secret':os.environ['YOUTUBE_CLIENT_SECRET'],'auth_uri':'https://accounts.google.com/o/oauth2/auth','token_uri':'https://oauth2.googleapis.com/token'}}, scopes=['https://www.googleapis.com/auth/youtube.upload',YOUTUBE_COMMENT_SCOPE],state=state,redirect_uri=os.environ['YOUTUBE_REDIRECT_URI'])
+ return Flow.from_client_config({'web':{'client_id':os.environ['YOUTUBE_CLIENT_ID'],'client_secret':os.environ['YOUTUBE_CLIENT_SECRET'],'auth_uri':'https://accounts.google.com/o/oauth2/auth','token_uri':'https://oauth2.googleapis.com/token'}}, scopes=['https://www.googleapis.com/auth/youtube.upload'],state=state,redirect_uri=os.environ['YOUTUBE_REDIRECT_URI'])
 @app.get('/oauth/youtube')
 def youtube_connect():
  session['oauth_profile']=profile_id(); f=flow(); url,state=f.authorization_url(access_type='offline',prompt='consent'); session['oauth_state']=state; session['oauth_verifier']=f.code_verifier; return redirect(url)
 @app.get('/oauth/youtube/callback')
 def youtube_callback():
+ if comment_authorization.matches('YouTube'): return comment_authorization.callback('YouTube')
  state=session.pop('oauth_state',None)
  if not state or not secrets.compare_digest(state,request.args.get('state','')): abort(400,'Invalid OAuth state')
  if request.args.get('error'): return 'Google authorization declined',400
@@ -467,8 +470,8 @@ def dispatch_start():
   for r in stale: notice(c,r['profile_id'],'error','Interrupted upload — '+r['title'])
   tasks=due_tasks(c,now)
   comments=due_comment_tasks(c)
-  # Preserve upload priority while allowing quick comment tasks to make progress.
-  tasks=tasks[:2]+comments+tasks[2:]
+  # Preserve the original upload and verification ordering; comments follow.
+  tasks=tasks+comments
   lease=secrets.token_urlsafe(24) if tasks else None
   c.execute("UPDATE thunder_dispatch SET lease=%s,expires=now()+interval '15 minutes',tasks=%s WHERE id=1",(lease,Jsonb(tasks)))
   c.execute("INSERT INTO thunder_health VALUES('Dispatch',now(),%s) ON CONFLICT(platform) DO UPDATE SET last_run=now(),result=EXCLUDED.result",('queued_'+str(len(tasks)),))
@@ -853,5 +856,6 @@ def friendly_error(error):
  return render_template('error.html',message=error.description,profile=request.values.get('profile','default')),error.code
 
 engagement=Engagement(app,db,profile_id,back,cipher,graph,safe_error,notice)
+comment_authorization=CommentAuthorization(app,db,profile_id,back,cipher,lambda *a,**kw:graph(*a,**kw),safe_error)
 
 if __name__=='__main__': app.run(port=int(os.getenv('PORT','5000')))

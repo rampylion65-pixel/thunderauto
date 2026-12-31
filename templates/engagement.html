@@ -1,4 +1,24 @@
 <div class="page" id="comments">
+  <section class="comment-auth-panel">
+    <div class="row between"><div><h2>Comment access</h2><p>Authorize only commenting. Your existing publishing connections stay untouched.</p></div><a class="linkbutton" href="#accounts">Publishing accounts</a></div>
+    <div class="accounts">
+      {% for p,c in [('Facebook',facebook),('YouTube',connected)] %}
+      {% set grant=engagement.access.get(p) %}
+      <div class="account access-card">
+        <div class="row between">{{platform(p)}}<span class="label {{'neutral' if grant else 'wait'}}">{{'Access connected' if grant else 'Authorization required'}}</span></div>
+        {% if grant %}<h3>{{grant.identity_name}}</h3><small>Account ID: {{grant.identity_id}}</small>
+        {% elif p=='Facebook' and c %}<h3>{{c.page_name}}</h3><p>Authorize the same Page with Meta comment permission.</p>
+        {% elif c %}<p>Choose the correct YouTube channel when granting comment access.</p>
+        {% else %}<p>Connect a publishing account first.</p>{% endif %}
+        <div class="row access-actions">
+          {% if c %}<form method="post" action="/engagement/authorize">{{fields()}}<input type="hidden" name="platform" value="{{p}}"><button>{{'Refresh comment access' if grant else 'Authorize '+p+' comments'}}</button></form>{% else %}<a class="linkbutton" href="#accounts">Connect account</a>{% endif %}
+          {% if grant %}<form method="post" action="/engagement/disconnect" onsubmit="return confirm('Remove local comment access only? Publishing stays connected.')">{{fields()}}<input type="hidden" name="platform" value="{{p}}"><button class="secondary">Remove comment access</button></form>{% endif %}
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+    <small>Queued comments wait until their platform has separate access. A connected grant is not a guarantee that every video accepts comments. Test your own video first.</small>
+  </section>
   <section>
     <div class="row between"><h2>Auto Comments</h2><span class="label {{'neutral' if engagement.settings.enabled else 'wait'}}">{{'Enabled for this profile' if engagement.settings.enabled else 'Paused for this profile'}}</span></div>
     <div class="stats">
@@ -39,15 +59,15 @@
   </section>
   <section>
     <div class="row between"><h2>Test a real comment</h2><span class="label neutral">One video · current profile</span></div>
-    <p>Select the desired profile in the sidebar, choose its connected account, paste a direct video link and enter a relevant comment. This posts exactly one real comment if permitted. Use your own video for a reliable test; it does not enable auto comments.</p>
+    <p>Select the desired profile in the sidebar, choose its authorized comment account, paste a direct video link and enter a relevant comment. This posts exactly one real comment if permitted. Use your own video for a reliable test; it does not enable auto comments.</p>
     <form method="post" action="/engagement/test">
       {{fields()}}
       <div class="formgrid"><div>
         <label for="testPlatform">Connected platform</label>
         <select id="testPlatform" name="platform" required>
           <option value="">Choose account</option>
-          <option value="YouTube" {% if not connected %}disabled{% endif %}>YouTube {{'— connected' if connected else '— reconnect'}}</option>
-          <option value="Facebook" {% if not facebook %}disabled{% endif %}>Facebook {{'— '+facebook.page_name if facebook else '— reconnect'}}</option>
+          <option value="YouTube" {% if not engagement.access.get('YouTube') %}disabled{% endif %}>YouTube {{'— '+engagement.access['YouTube'].identity_name if engagement.access.get('YouTube') else '— authorize comments first'}}</option>
+          <option value="Facebook" {% if not engagement.access.get('Facebook') %}disabled{% endif %}>Facebook {{'— '+engagement.access['Facebook'].identity_name if engagement.access.get('Facebook') else '— authorize comments first'}}</option>
         </select>
       </div><div>
         <label for="testVideoUrl">Direct video URL</label>
@@ -56,7 +76,7 @@
       <label for="testCommentText">Comment text</label>
       <textarea id="testCommentText" name="message" maxlength="1000" required rows="3" placeholder="Write a relevant test comment."></textarea>
       <label><input type="checkbox" name="confirm" value="yes" required> I understand this posts a real comment from the selected account and is appropriate for this video.</label>
-      <button type="submit" {% if not connected and not facebook %}disabled{% endif %}>Send test comment</button>
+      <button type="submit" {% if not engagement.access %}disabled{% endif %}>Send test comment</button>
     </form>
     {% if engagement.tests %}
     <h3>Recent tests</h3>
@@ -84,6 +104,6 @@
     {% else %}<p>No comment jobs yet. Test the connection, then enable automatic comments.</p>{% endfor %}
     </div>
   </section>
-  <section><h2>Platform requirements</h2><p>Reconnect each channel or Page after granting comment permissions. YouTube Shorts URLs in comments are not clickable; use your channel profile links too. Videos with disabled comments, made-for-kids content, unsupported Facebook videos, authorization errors and restricted accounts cannot be forced to accept comments.</p><a class="linkbutton" href="#accounts">Manage social accounts</a></section>
+  <section><h2>Platform requirements</h2><p>Grant comment access above without reconnecting publishing accounts. YouTube Shorts URLs in comments are not clickable; use your channel profile links too. Videos with disabled comments, made-for-kids content, unsupported Facebook videos, authorization errors and restricted accounts cannot be forced to accept comments.</p><a class="linkbutton" href="#accounts">Manage social accounts</a></section>
 </div>
 <script src="/static/engagement.js"></script>

@@ -1,0 +1,40 @@
+THUNDERAUTO V16.1 | 2027 EDITION
+================================
+
+Existing service: thunderauto (Render)
+Existing website: https://happyworkers.autos
+Existing repository: https://github.com/rampylion65-pixel/thunderauto.git
+Existing local Git Bash folder: ~/thunderauto-v15-upload
+
+1. Back up the database and repository. Extract this archive.
+2. Copy the CONTENTS of ThunderAuto-V16.1-2027-Edition/thunderauto-main
+   into your existing ~/thunderauto-v15-upload folder, replacing source
+   files. Include the hidden .github folder. Do not copy into your user
+   home folder or create a nested thunderauto-main folder in the repo.
+   Keep the existing .git folder and any private .env file; never commit it.
+3. In Render > thunderauto > Environment, remove ONLY the experimental
+   META_CONFIG_ID value 1537787794873131 if you added it during V16 comment
+   troubleshooting. Preserve the other environmental variables and secrets.
+4. Git Bash:
+      cd ~/thunderauto-v15-upload
+      git rev-parse --show-toplevel
+      git status --short
+   Confirm this is the actual ThunderAuto repository, not C:/Users/Heart.
+   Stage known source paths explicitly (no private .env):
+      git add app.py comment_auth.py comment_auth_policy.py engagement.py engagement_runtime.py smart.py static templates tests README.txt TEST-REPORT.txt QUICK-UPDATE.txt .env.example
+      git status --short
+      git commit -m "ThunderAuto V16.1 - 2027 Edition"
+      git push origin main
+5. Wait for latest commit to be Live in Render. Do not disconnect working
+   accounts or reconnect until the corrected code and env are deployed.
+6. Open existing site. Check queue and legacy Accounts first.
+7. Auto Comments > Authorize Facebook comments for the relevant profile.
+   This may need Meta permissions/approval. If Meta refuses, keep the original
+   publication connection as-is. Do not choose advertising Pixels.
+8. Authorize YouTube comments separately if desired. Review actual account
+   identity. Test your own public video with a single relevant comment.
+9. Only after a successful test, enable automatic comments for eligible
+   scheduled posts. Dates, files and publish credentials stay unchanged.
+
+The existing scheduler Worker and webhook/token do NOT require replacement.
+Do not reset your database, API keys or APP_SECRET_KEY.
